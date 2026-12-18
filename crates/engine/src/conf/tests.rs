@@ -369,3 +369,67 @@ fn quic_listen_needs_a_certificate_from_1_25() {
     assert!(checked("1.25", "").1.iter().any(|n| n.contains(what)));
     assert!(!checked("1.30", "ssl_reject_handshake on;").1.iter().any(|n| n.contains(what)));
 }
+
+#[test]
+fn json_set_is_checked_from_1_31() {
+    use crate::nginx_version::with;
+    let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    assert_eq!(error("1.31", &http("json_set $v $arg_data user.name;")), None);
+    assert_eq!(error("1.31", &http("json_set $v $arg_data 'obj[\"a.b\"].c[2]';")), None);
+    assert_eq!(error("1.31", &http("json_set $v $arg_data [0];")), None);
+    assert_eq!(error("1.30", &http("json_set $v $arg_data user.name;")), Some("unknown directive \"json_set\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set v $arg_data a;")), Some("invalid variable name \"v\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set $v arg_data a;")), Some("invalid variable name \"arg_data\" in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set $host $arg_data a; json_set $v $arg_data a;")), Some("the duplicate \"host\" variable in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set $v $arg_data a; json_set $V $arg_data b;")), Some("json_set variable \"V\" is already defined in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_set $v $arg_data '';")), Some("empty json_set path in t.conf:1".into()));
+    for bad in ["a..b", ".a", "a[x]", "a[0", "a.", "a[\"b\"]c", "a[\"\\q\"]", "$a"] {
+        assert_eq!(error("1.31", &http(&format!("json_set $v $arg_data '{bad}';"))), Some(format!("invalid json_set path \"{bad}\" in t.conf:1")), "{bad}");
+    }
+}
+
+#[test]
+fn json_max_depth_is_checked_from_1_31() {
+    use crate::nginx_version::with;
+    let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 204; }} }}");
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    assert_eq!(error("1.31", &http("json_max_depth 256;")), None);
+    assert_eq!(error("1.31", &http("json_max_depth 0;")), Some("value must be between 1 and 256 in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_max_depth 257;")), Some("value must be between 1 and 256 in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_max_depth deep;")), Some("\"json_max_depth\" directive invalid number in t.conf:1".into()));
+    assert_eq!(error("1.31", &http("json_max_depth 8; json_max_depth 9;")), Some("\"json_max_depth\" directive is duplicate in t.conf:1".into()));
+    assert_eq!(error("1.30", &http("json_max_depth 8;")), Some("unknown directive \"json_max_depth\" in t.conf:1".into()));
+}
+
+#[test]
+fn a_directive_the_chosen_minor_lacks_is_refused_as_its_nginx_refuses() {
+    use crate::nginx_version::with;
+    let error = |minor: &str, conf: &str| with(at_minor(minor), || checked_alone(conf).0.err());
+    let http = |line: &str| format!("events {{}} http {{ server {{ listen 8080; {line} return 204; }} }}");
+    let stream = |line: &str| format!("events {{}} stream {{ server {{ listen 8080; {line} proxy_pass 127.0.0.1:8081; }} }}");
+    assert_eq!(error("1.28", &http("ssl_certificate_compression on;")), Some("unknown directive \"ssl_certificate_compression\" in t.conf:1".into()));
+    assert_eq!(error("1.18", &http("ssl_ocsp on;")), Some("unknown directive \"ssl_ocsp\" in t.conf:1".into()));
+    assert_eq!(error("1.24", &stream("server_name a.example;")), Some("\"server_name\" directive is not allowed here in t.conf:1".into()));
+    assert_eq!(error("1.25", &stream("server_name a.example;")), None);
+    assert_eq!(error("1.30", &http("tunnel_pass;")), Some("unknown directive \"tunnel_pass\" in t.conf:1".into()));
+    let (result, notes) = with(at_minor("1.31"), || checked_alone(&http("tunnel_pass;")));
+    assert_eq!(result.err(), None);
+    assert!(notes.iter().any(|n| n.contains("\"tunnel_pass\"")), "{notes:?}");
+}
+
+#[test]
+fn json_set_source_and_path_keys_follow_nginx_1_31() {
+    use crate::nginx_version::with;
+    let http = |lines: &str| format!("events {{}} http {{ {lines} server {{ listen 8080; return 200 $v; }} }}");
+    let error = |conf: &str| with(at_minor("1.31"), || checked_alone(conf).0.err());
+    assert_eq!(error(&http("json_set $v $nosuch a;")), Some("unknown \"nosuch\" variable in t.conf:1".into()));
+    assert_eq!(error(&http("map $uri $body { default x; } json_set $v $body a;")), None);
+    assert_eq!(error(&http("json_set $w $arg_data a; json_set $v $w b;")), None);
+    assert_eq!(error(&http(r#"json_set $v $arg_data '["\ud83d\ude00"]';"#)), None);
+    assert_eq!(error(&http(r#"json_set $v $arg_data '["\ud83d"]';"#)), Some(r#"invalid json_set path "["\ud83d"]" in t.conf:1"#.into()));
+    assert_eq!(error(&http(r#"json_set $v $arg_data '["\ude00"]';"#)), Some(r#"invalid json_set path "["\ude00"]" in t.conf:1"#.into()));
+    assert_eq!(error(&http(r#"json_set $v $arg_data '["\ud83d\u0041"]';"#)), Some(r#"invalid json_set path "["\ud83d\u0041"]" in t.conf:1"#.into()));
+    let n = with(at_minor("1.31"), || checked_alone(&http("json_set $v $arg_data a;")).1);
+    assert!(n.iter().any(|n| n.contains("\"json_set\" is accepted by nginx; twinx's server does not run it")), "{n:?}");
+}

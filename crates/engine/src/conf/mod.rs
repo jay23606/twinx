@@ -79,6 +79,7 @@ pub mod mirror;
 pub mod media;
 pub mod analysis;
 pub mod hash;
+pub mod json;
 pub mod http_block;
 pub mod journal;
 pub mod mail;
@@ -946,6 +947,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                     Some((raised, message)) if raised == e && !b.analysis => format!("{message} in {}", d.end),
                     _ => e,
                 })?;
+                json::json_sources(b.skips.get(&(block.as_ptr() as usize)).map_or(&[][..], Vec::as_slice), &b.names)?;
                 b.journal.push(journal::Event::End(journal::Block::Http));
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
@@ -1016,10 +1018,11 @@ pub fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut
         Context::HttpLimitExcept => "limit_except",
         _ => return None,
     }));
-    for d in block {
+    for (i, d) in block.iter().enumerate() {
         if !directives().any(|s| s.0 == d.name) {
             let name = &d.name;
             note_unread(d, ctx, notes)?;
+            json::json_directive(block, i)?;
             if nginx_has(name) {
                 if let Some(level) = level {
                     let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
