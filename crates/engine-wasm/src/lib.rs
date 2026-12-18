@@ -130,9 +130,9 @@ pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, mai
 }
 
 #[wasm_bindgen(unchecked_return_type = "CheckAnswer")]
-pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, nginx: Option<String>) -> JsValue {
+pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, nginx: Option<String>, whole: Option<bool>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
-    json_parse(&at_nginx(nginx.as_deref(), check_failed, || check_json(&text, main)))
+    json_parse(&at_nginx(nginx.as_deref(), check_failed, || check_json_with(&text, main, whole.unwrap_or(false))))
 }
 
 #[wasm_bindgen(unchecked_return_type = "ExplainAnswer")]
@@ -169,13 +169,18 @@ const NOT_FILES: &str = "files must be an object that maps paths to text or byte
 
 pub struct MapFiles {
     files: BTreeMap<String, Vec<u8>>,
+    whole: bool,
     open: Cell<usize>,
     left: Cell<usize>,
 }
 
 impl MapFiles {
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
-        MapFiles { files, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
+        MapFiles { files, whole: false, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
+    }
+
+    pub fn whole(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
+        MapFiles { whole: true, ..MapFiles::new(files) }
     }
 }
 
@@ -227,6 +232,8 @@ impl Files for MapFiles {
     }
 
     fn complete(&self) -> bool { false }
+
+    fn whole(&self) -> bool { self.whole }
 
     fn deepest(&self) -> usize { MAX_NESTED }
 }
@@ -549,9 +556,9 @@ fn said_json(said: &Said) -> String {
     format!("{{\"message\":{},{}}}", quote(&said.message), at_json(file, line))
 }
 
-fn check_files(files_json: &str, main: &str) -> Result<report::Report, String> {
+fn check_files(files_json: &str, main: &str, whole: bool) -> Result<report::Report, String> {
     let map = read_files(files_json).ok_or(NOT_FILES)?;
-    let files = MapFiles::new(map);
+    let files = if whole { MapFiles::whole(map) } else { MapFiles::new(map) };
     let (text, _open) = files.read(Path::new(main))?;
     Ok(report::check(&text, Path::new(main), &files, &Page(&files)))
 }
@@ -565,7 +572,11 @@ pub fn check_failed(message: String) -> String {
 }
 
 pub fn check_json(files_json: &str, main: &str) -> String {
-    report_json(&check_files(files_json, main).unwrap_or_else(failed_report))
+    check_json_with(files_json, main, false)
+}
+
+pub fn check_json_with(files_json: &str, main: &str, whole: bool) -> String {
+    report_json(&check_files(files_json, main, whole).unwrap_or_else(failed_report))
 }
 
 fn report_json(report: &report::Report) -> String {
@@ -1011,6 +1022,15 @@ mod tests {
             ), false)
         );
         assert_eq!(check_json("{}", "a.conf"), answer(r#"{"message":"file \"a.conf\" was not given","file":null,"line":null}"#, "", true));
+    }
+
+    #[test]
+    fn a_whole_map_makes_only_certificates_and_keys_missing() {
+        let module = r#"{"nginx.conf":"load_module modules/ngx_http_geoip_module.so;\nevents {}\n"}"#;
+        assert!(check_json_with(module, "nginx.conf", true).contains(r#""refused":false"#));
+        let tls = r#"{"nginx.conf":"events {}\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\n}\n"}"#;
+        assert!(check_json_with(tls, "nginx.conf", true).contains("BIO_new_file() failed"));
+        assert!(check_json_with(tls, "nginx.conf", false).contains(r#""refused":false"#));
     }
 
     #[test]

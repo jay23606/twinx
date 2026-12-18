@@ -129,8 +129,25 @@ mod tests {
     use crate::conf::tests::Literals;
     use crate::config::tests::Mem;
 
+    struct Holding<'a>(&'a Mem);
+
+    impl crate::host::Host for Holding<'_> {
+        fn root(&self) -> bool { Literals.root() }
+        fn cpus(&self) -> usize { Literals.cpus() }
+        fn page_size(&self) -> u64 { Literals.page_size() }
+        fn cacheline(&self) -> u64 { Literals.cacheline() }
+        fn hostname(&self) -> Option<String> { Literals.hostname() }
+        fn user(&self, name: &str) -> std::io::Result<u32> { Literals.user(name) }
+        fn group(&self, name: &str) -> std::io::Result<u32> { Literals.group(name) }
+        fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Literals.resolve(host, port) }
+        fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Literals.addrinfo(name) }
+        fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { Literals.trial_map(size) }
+        fn files(&self) -> &dyn crate::config::Files { self.0 }
+    }
+
     fn checked(text: &str, files: Vec<(&'static str, &'static str)>) -> Report {
-        check(text.as_bytes(), Path::new("/c/t.conf"), &Mem(files), &Literals)
+        let files = Mem(files);
+        check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files))
     }
 
     fn said(message: &str, file: &str, line: u64) -> Said {
@@ -183,6 +200,8 @@ mod tests {
         }
     }
 
+    const CERT: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n";
     const NO_CERTIFICATE: &str = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
 
     fn noted(report: &Report) -> Vec<&str> {
@@ -251,7 +270,7 @@ mod tests {
             ("listen 80;\nscgi_cache z;\nlocation / {\n}", "\"scgi_cache\" zone \"z\" is unknown"),
             ("uwsgi_cache z;\nserver {\nlisten 80;\n}", "\"uwsgi_cache\" zone \"z\" is unknown"),
         ] {
-            let report = checked(text, vec![("/c/given.conf", "include missing.conf;\n")]);
+            let report = checked(text, vec![("/c/given.conf", "include missing.conf;\n"), ("/c/a.crt", CERT), ("/c/a.key", KEY)]);
             assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, vec![what]), "{text}");
         }
     }
@@ -369,7 +388,7 @@ mod tests {
     }
 
     fn checked_at(minor: &str, text: &str) -> Report {
-        crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(text, Vec::new()))
+        crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || checked(text, vec![("/c/a.crt", CERT), ("/c/a.key", KEY)]))
     }
 
     #[test]
