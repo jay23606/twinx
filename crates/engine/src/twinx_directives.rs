@@ -5,7 +5,11 @@ pub const MANY: usize = usize::MAX;
 pub type TwinxDirective = (&'static str, &'static [Context], usize, usize, bool);
 
 pub fn twinx_has(name: &str) -> bool {
-    TWINX_DIRECTIVES.iter().any(|d| d.0 == name)
+    TWINX_DIRECTIVES.iter().any(|d| d.0 == name) && in_version(name)
+}
+
+pub fn in_version(name: &str) -> bool {
+    name != "ssl" || crate::nginx_version::before("1.25")
 }
 
 pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
@@ -105,6 +109,7 @@ pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("pop3_auth", &[Mail, MailServer], 1, MANY, false),
     ("smtp_auth", &[Mail, MailServer], 1, MANY, false),
     ("starttls", &[Mail, MailServer], 1, 1, false),
+    ("ssl", &[Mail, MailServer], 1, 1, false),
     ("auth_http_pass_client_cert", &[Mail, MailServer], 1, 1, false),
     ("max_errors", &[Mail, MailServer], 1, 1, false),
     ("proxy_protocol", &[Mail, MailServer], 1, 1, false),
@@ -487,6 +492,7 @@ pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("expires", &[Http, HttpServer, HttpLocation, HttpLocationIf], 1, 2, false),
     ("post_action", &[Http, HttpServer, HttpLocation, HttpLocationIf], 1, 1, false),
     ("absolute_redirect", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("ssl", &[Http, HttpServer], 1, 1, false),
     ("server_tokens", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("server_name_in_redirect", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("port_in_redirect", &[Http, HttpServer, HttpLocation], 1, 1, false),
