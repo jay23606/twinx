@@ -17,7 +17,10 @@ pub fn in_version(name: &str) -> bool {
     }
 }
 
-pub const SINCE_1_31: &[&str] = &["least_time"];
+pub const SINCE_1_31: &[&str] = &[
+    "least_time", "proxy_ssl_alpn", "tunnel_pass", "tunnel_bind", "tunnel_buffer_size", "tunnel_connect_timeout", "tunnel_next_upstream", "tunnel_next_upstream_timeout",
+    "tunnel_next_upstream_tries", "tunnel_read_timeout", "tunnel_send_lowat", "tunnel_send_timeout", "tunnel_socket_keepalive", "tunnel_socket_rcvbuf", "tunnel_socket_sndbuf",
+];
 
 pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("daemon", &[Main], 1, 1, false),
@@ -69,6 +72,7 @@ pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("proxy_ssl_conf_command", &[Stream, StreamServer], 2, 2, false),
     ("proxy_ssl_server_name", &[Stream, StreamServer], 1, 1, false),
     ("proxy_ssl_name", &[Stream, StreamServer], 1, 1, false),
+    ("proxy_ssl_alpn", &[Stream, StreamServer], 1, MANY, false),
     ("proxy_ssl_verify", &[Stream, StreamServer], 1, 1, false),
     ("proxy_ssl_ciphers", &[Stream, StreamServer], 1, 1, false),
     ("proxy_ssl_protocols", &[Stream, StreamServer], 1, MANY, false),
@@ -347,6 +351,19 @@ pub const TWINX_DIRECTIVES: &[TwinxDirective] = &[
     ("uwsgi_pass_request_body", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("uwsgi_modifier1", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("uwsgi_modifier2", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_pass", &[HttpServer, HttpLocation, HttpLocationIf], 0, 1, false),
+    ("tunnel_bind", &[Http, HttpServer, HttpLocation], 1, 2, false),
+    ("tunnel_buffer_size", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_connect_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_next_upstream", &[Http, HttpServer, HttpLocation], 1, MANY, false),
+    ("tunnel_next_upstream_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_next_upstream_tries", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_read_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_send_lowat", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_send_timeout", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_socket_keepalive", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_socket_rcvbuf", &[Http, HttpServer, HttpLocation], 1, 1, false),
+    ("tunnel_socket_sndbuf", &[Http, HttpServer, HttpLocation], 1, 1, false),
     ("open_log_file_cache", &[Http, HttpServer, HttpLocation], 1, 4, false),
     ("open_log_file_cache", &[Stream, StreamServer], 1, 4, false),
     ("client_body_temp_path", &[Http, HttpServer, HttpLocation], 1, 4, false),
