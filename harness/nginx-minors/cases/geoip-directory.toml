@@ -1,0 +1,15 @@
+conf = '''
+load_module modules/ngx_http_geoip_module.so;
+events { }
+http {
+    geoip_country /etc/nginx/conf.d;
+    server {
+        listen 8080;
+        return 200 "ok";
+    }
+}
+'''
+
+[files]
+"/etc/nginx/conf.d/geoip.conf" = '''
+'''
