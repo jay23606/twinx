@@ -38,29 +38,36 @@ pub fn password_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
     lines
 }
 
-pub fn wrong_password(key: &[u8], passwords: &[Vec<u8>]) -> Option<&'static str> {
+pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Vec<u8>)>, &'static str> {
     if let Some((_, der)) = block(key, |name| name == "ENCRYPTED PRIVATE KEY") {
-        let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()).ok()?;
-        let refused = |password: &Vec<u8>| matches!(info.decrypt(password), Err(pkcs8::Error::EncryptedPrivateKey(pkcs8::pkcs5::Error::DecryptFailed)));
-        return passwords.iter().all(refused).then(bad_decrypt)
+        let Ok(info) = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()) else { return Ok(None) };
+        let mut refused = true;
+        for password in passwords {
+            match info.decrypt(password) {
+                Ok(plain) => return Ok(Some(("PRIVATE KEY".to_string(), plain.as_bytes().to_vec()))),
+                Err(pkcs8::Error::EncryptedPrivateKey(pkcs8::pkcs5::Error::DecryptFailed)) => {}
+                Err(_) => refused = false,
+            }
+        }
+        return if refused { Err(bad_decrypt()) } else { Ok(None) }
     }
-    let (size, iv, body) = legacy(key)?;
-    passwords.iter().all(|password| !unpadded(size, &bytes_to_key(password, &iv[..8], size), &iv, &body)).then(legacy_bad_decrypt)
+    let Some((name, size, iv, body)) = legacy(key) else { return Ok(None) };
+    passwords.iter().find_map(|password| unpadded(size, &bytes_to_key(password, &iv[..8], size), &iv, &body)).map(|plain| Some((name, plain))).ok_or_else(legacy_bad_decrypt)
 }
 
-fn legacy(key: &[u8]) -> Option<(usize, Vec<u8>, Vec<u8>)> {
+fn legacy(key: &[u8]) -> Option<(String, usize, Vec<u8>, Vec<u8>)> {
     let text = String::from_utf8_lossy(key);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
     let name = lines.find_map(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
     let (cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
-    let size = match cipher { "AES-128-CBC" => 16, "AES-192-CBC" => 24, "AES-256-CBC" => 32, _ => return None };
+    let (size, block) = match cipher { "AES-128-CBC" => (16, 16), "AES-192-CBC" => (24, 16), "AES-256-CBC" => (32, 16), "DES-EDE3-CBC" => (24, 8), _ => return None };
     let iv = (0..iv.len()).step_by(2).map(|i| iv.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>()?;
-    if iv.len() != 16 { return None }
+    if iv.len() != block { return None }
     let end = format!("-----END {name}-----");
     let body: Vec<u8> = lines.take_while(|l| *l != end).flat_map(|l| l.bytes().filter(|b| !b.is_ascii_whitespace())).collect();
     let body = crate::tls_files::base64(&body)?;
-    (!body.is_empty() && body.len() % 16 == 0).then_some((size, iv, body))
+    (!body.is_empty() && body.len() % block == 0).then_some((name, size, iv, body))
 }
 
 fn bytes_to_key(password: &[u8], salt: &[u8], size: usize) -> Vec<u8> {
@@ -75,13 +82,14 @@ fn bytes_to_key(password: &[u8], salt: &[u8], size: usize) -> Vec<u8> {
     key
 }
 
-fn unpadded(size: usize, key: &[u8], iv: &[u8], body: &[u8]) -> bool {
+fn unpadded(size: usize, key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>> {
     use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
     let mut buf = body.to_vec();
-    match size {
-        16 => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).is_ok_and(|d| d.decrypt_padded::<Pkcs7>(&mut buf).is_ok()),
-        24 => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).is_ok_and(|d| d.decrypt_padded::<Pkcs7>(&mut buf).is_ok()),
-        _ => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv).is_ok_and(|d| d.decrypt_padded::<Pkcs7>(&mut buf).is_ok()),
+    match (size, iv.len()) {
+        (24, 8) => cbc::Decryptor::<des::TdesEde3>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
+        (16, _) => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
+        (24, _) => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
+        _ => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
     }
 }
 
@@ -102,13 +110,17 @@ fn bad_decrypt() -> &'static str {
 }
 
 pub fn mismatch(cert: &[u8], key: &[u8]) -> Option<&'static str> {
-    let (_, cert) = block(cert, |name| ["TRUSTED CERTIFICATE", "CERTIFICATE", "X509 CERTIFICATE"].contains(&name))?;
     let (name, key) = block(key, |name| name == "PRIVATE KEY" || name.ends_with(" PRIVATE KEY"))?;
+    mismatched(cert, &name, &key)
+}
+
+pub fn mismatched(cert: &[u8], name: &str, key: &[u8]) -> Option<&'static str> {
+    let (_, cert) = block(cert, |name| ["TRUSTED CERTIFICATE", "CERTIFICATE", "X509 CERTIFICATE"].contains(&name))?;
     let theirs = certificate_key(&cert)?;
-    let ours = match name.as_str() {
-        "PRIVATE KEY" => pkcs8_key(&key)?,
-        "RSA PRIVATE KEY" => rsa_key(&key)?,
-        "EC PRIVATE KEY" => Public::Point(EC, ec_point(&key)?.into()),
+    let ours = match name {
+        "PRIVATE KEY" => pkcs8_key(key)?,
+        "RSA PRIVATE KEY" => rsa_key(key)?,
+        "EC PRIVATE KEY" => Public::Point(EC, ec_point(key)?.into()),
         _ => return None,
     };
     let differs = match (&theirs, &ours) {
@@ -475,7 +487,7 @@ W1AyTGfKg9f/Qkd0VER+ufH1wb9cvl7hLxU2Y8yMoKc=
 ";
 
     fn tried(minor: &str, key: &str, file: &str) -> Option<&'static str> {
-        at_nginx(minor, || wrong_password(key.as_bytes(), &password_lines(file.as_bytes())))
+        at_nginx(minor, || decrypted(key.as_bytes(), &password_lines(file.as_bytes())).err())
     }
 
     #[test]
@@ -501,6 +513,125 @@ W1AyTGfKg9f/Qkd0VER+ufH1wb9cvl7hLxU2Y8yMoKc=
         assert_eq!(tried("1.31", LEGACY_SECRET, "wrong-secret\nsecret\n"), None);
         assert_eq!(tried("1.31", LEGACY_SECRET, "wrong-secret\n"), Some("error:1C800064:Provider routines::bad decrypt error:04800065:PEM routines::bad decrypt"));
         assert!(tried("1.18", LEGACY_SECRET, "wrong-secret\n").unwrap().ends_with("PEM_do_header:bad decrypt"));
+    }
+
+    const RSA_OTHER_SECRET: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIC5TBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQU0a6afAorzAb/lXF
+YJbheQICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEGcWclAjelcobsnO
+26/VHugEggKAUBQQMBY5B1nxYzZRly6yXV0n6beu+b3kkcMK8LLp/QAbPAAmoDX7
+6LKzjt4Q9tBT7kgtITaNgjn3xegeSjWdvwORnBWXDFL3AD7Dkpy5pjZt1goL1ybN
+LdtbeOcqUPeeookyVBohD4MC7zCo+OREaOMRxKtHEV2J/nJsgZQHYN1ANE8xrnIO
+4JPfA246xs45apr1LaIBTfhlm0dBaHF9NO9/pjFWNZw9GvGjv/NMIA9KoH9EwMSz
+sXi8R2efrsGxUqceA/VfqVSxH3897/4eAEUP2u3IY+TruscrFKG0NCAqhSww/9ZK
++PZofqLxXDUj49jAWWM71SgedV7OYDpPjIcNzebYH4qNYM6pN9DDNSArr25eZUuy
+EiyGvDmis1AhPN6o62Al+8j1i7mXzVgyw3h3j+x+++Wgd0IhDDAJsnRxK+5ge1DW
+y/FO/FvTImj/wVc92mG36/MLdQ9fFQbx1EML1wGgBpH4bYOeXqB3CUxf1+nt9bwg
+Qrqq3UshPnzLQNubwoOhWkKIW9+/L5aBii0enzs++R9c+AundtZBUMAkTMOZmxSG
+/FxYuNljdTeMW4/n5Pd2tn4EBkW3/JyfDTMFiqI6q1ndwQ508RUC2xqXytz9WjQE
+nu7E5qkV4CH13K2cL4FDQh5UrkSG1iev3TRe/Wy7DgkBkTR7RR04FYdeUHc+C36V
+D20vRTQNyTbCKv1kRLWHoaWnxhJq8i81gDtcrDqXPQWYSLMXsgMmark0Wxxc8wqv
+uXN/+0fNyVyGLy2i1b7EU2LUNkC9f8tjA8AgpsF9uPJvBv+yfamIrTosoYk9a4Xp
+MbQYNLWtUUGLxd+eWCSviMaO/fJmlmNSiA==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+    const RSA_KEY_SECRET: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIC5TBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQRC8FmIeq8rNfRYgA
+Mim8EwICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPIF3CKaCle98YDO
+IG1/92YEggKAf/ibrupNPhvZKt7M6d+qWgojNoMYgxIbMc4hUc4hln49f0Hq8Se8
+Lp+tLtDwRsTyu7fn4GWhhezV6agFe5aT6af05AN7CoYPP9KYFDB6VND09sk868b2
+fu5Hkxh2IB2yRgNqJWnNwbxNWYHLO/5peHTClm4YjEFwbof3P0F5fZOC0Fr04aVP
+W4z1ZMlfazkyNG7G9tbcML0CGxkPMxq2Yl5Whnmvza4StzEiAW9foSsZv0v6m0Gf
+wtQBVTx3lm6AxfUB2X62EhBg+K2/Iek2uA8zrIT/+i6bsTRnBdPVRSi3RGqIMJOX
+in8MyDehyMQ4gIhRoVUH4S//4a/2nWdURDscfqhtJvRiKU/gfYTRzf65hHeaqimu
+Ve3apiOMIhsmKsSNGNBapNvU2qFfq5cS3WKKKp8ze14IAoQQnk/p4Zybb3W5HERr
+Ix9TetTiPPAb4hlJI8DXvo9mgDPTSgITBas0YENVg/Z9vEaLfrgeelsGxbIrreNd
+g6rPuxdpHjlQpHGo0VsUFsy4Fg1GoNcoKEV71lHI+cQ2pNQlrnKccFvE80QQ3zqe
+frMvAd7c7zIJN8xki6acv0MQ9Sk3D8LwVJf9xzYSirKj1VUIAZMUTq+RXyyARmB9
+Cu5/AP9Fidubc2XuA0QOAgPnEahGkQ5Zqo8y2vUlqZWG++3qoJCuvL8G+ZhMdHML
+ZWbsArhQx+tJO9691dZL4I+wVFEsfeJyp/rUhh1QyXtnTJHrXRjHpFCJAMQUrRPf
+FuOZ20A8RozV15CrIKW5H9EczzrK+4Xzk4fBzKd++0DF86iqoVjN9R/S0eLDmW6H
+2RA31t0IDKa9PcvwVhO4aLlH1/aQevSQGQ==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+    const RSA_OTHER_LEGACY_SECRET: &str = "-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,A07FB0EB745EE6864E481F745CD72409
+
+7aTkvdrhKbLimBPEZcMOSB9wRwer4sv9cmbyaqfAIdDOc0TrTWxEgELgkm/9Enr7
+ltJicjDIn3agI/iKgydVTWO1eG7jnN35hVa20fkbUpz6rrknNFQYGMxSfPD43LSO
+tgtlEia4GGOD/gvyj7Wa5tW9qbv2vF723beydCniAwmfH2QMYO9Uawwsvcu6zO4G
+seKixe1QIXfZ54xfbYJLX7ZfDcQUbYMqwgH/Xhz7WSWqdQ9w7F0JJjhL8pS6ffuF
+sw4A+Q1nJxdni+TDwE/AoGim45DyLIfxad27zIl0jqWnZMpqUVmA0QqLKMIR6Ldo
+vIpMbtEvJ1C9SGcFYBzjtV2+MgdkIEjNeDvyKsxUPcFBEE+sET7M2ETcG+/VQM97
+mPhJLe48Ptx8EouoyGZWAWALSVLs5WvuqdlOKVzbudfE6M9QIxvzdPEGmqOLOgXF
+mXj7akBdlN99FVnpTUddv5PtglZU862L2coEjcKh2uRUvu3d9YIjgUrS0uiI0L/E
+Y/6+w+TF6SXKDhpEad+qaEzA6pmMe0Qk+7oyg7x66qsyap83ZOVGb62vSST0VNaC
+IZ8Mr+/TH8V36CehNRO3hkEFdWf/9AomtLGi41hUAVtOFZhW9cux3MmyUxebclMg
+C+xS5akF/lcJNwtp8G4yy9bNYsGBdO7bNRUowwDOsPvd8K66ldfqg1VIDPHk1H2Y
+DYixKiFCsSOAXMsCuq6MlRc714UPIZo6FMDWo3dJpMYp+6O36aJ7ltKut2a5ddem
+f0geqh59IjqcUxvabB/FgjSS/OlSDawuAWK5RrB3wP+VbYt+YgGZ53FZO6/ylBVx
+-----END RSA PRIVATE KEY-----
+";
+
+    const RSA_KEY_DES3_SECRET: &str = "-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,714C67FA8CC571E7
+
+qnskOV4yFQrX9Udq+VJh4RP0J/bZsmXllsLjlTjEz7/+Z2EwlcH0IDQxKu5VFEaX
+VWkz+gW9eD3PB2rozwzgrLdgxyyTDnKyD5r4H2oGk3KAJgNTQQDrC1QI+8yry5Lo
+yhaPcMNxeS8uyyWQaZHXH6jERo1BVpibRV4OjD2HE+7Oh2XWFobpBDa3ELWm0s55
+1f/+OzvSPb4XHj4dYlfzmIIifEldyYvryZRKd6cWM1/YdhFr4ukK9AJd7Ko1bZWh
+NYLMDhewUqB8vvh1bEgzYZdyeWD6sV6pNfPT8gNR6hpLT05aLgjLqdGS5vhDe930
+nY8OxYoprVNRgGW/COV7PZYlzMs67oz6wZcSK2/KHC0K+8zEZ3KMH5XXz3mHENAN
+6bRAtEzTrvCw4OxUCdcjVGypWEpnnRPst+TFawv53x94oQ3/oJsGKExfcn+UPLjR
+IL6vlX0SiZr0gf8pyOwOc1kfyrbGqd1mK/LSIjtcdpKuerNDCggFBZsvkn9AlArT
+6bY1Yqf3cLRFBU7i6OETxkkhSbFoyPFwKKB7MjVf/UdzsvKdi7xmWkyZizQQzzT/
+ReY+R9WwDTUbYxBLmnEylLrYGsS0KML2nwXzcWpovC4KBQMrADEbOcFgy1Nki+Li
+VIT+RQvEoIlQ1oRdhbYvXpR+5dSBgIaRC31PavH3X+QbyfDHBF3FpA7c3CWGpMuZ
+wslB74myYQj5dQTcIfOs9qEr2Ubup7GyvfC39xFVgjGHJVguvDq6gCopcA4m/z3G
+Rh2lEQYgYzFizkapA2ZlPswlvIoh1UiDzQiYVNqdSmPOnzf/rb5yLw==
+-----END RSA PRIVATE KEY-----
+";
+    const RSA_OTHER_DES3_SECRET: &str = "-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,46E2B902046FFA50
+
+DNCae5q+RmLWm6Y+EZMzkozwotzRZeQWmdrUWQY7CQy8O80RX7F6ydL8YtGYpCkY
+3ldbPqFmciD+ZprYdaWdsyHX8LNPFRBJyOXAGs1HXkQbaC8cKv6uE1ZZqAge23rX
+MFmkXh/sLlrsDe/UXFlR8Q0EyyFj/IDU2P9wVfdp8w1dYCIcYE85LTHp+PKZfDlb
+imQk72iHr2uSbqGHi/REfK70a0HGqXmBiiLuEn1QRscFwpjYvg8ns5S1MfPdbVIf
+XVvW0aQ3n+kfyMUhLSEusRKaLOAEQMxWLIt3v8SqwYdDAWMoLa9uJLhXD2kCnc7B
+/Gb4pU+hoPBIym0T9dOsUtgmCeQ5BcAFCgdaJqi1CJsrSq+aeKJEgX2S3UT5kt2k
+SFyJmRYrYFPo+XDUnOgL8GDjpP/yDdg2KQDsQ4H4A4f8MaABzPsFEoStEUEVaI8j
+T53iNomcicM00Op512A2PqXw24NRhlsIG4J+hl663j+BZbCmvFi3R2Gt7F3WBZjF
+RTUzX7mcXcIrFog5QC9oz9VOxwlq00o/DxRKU96MYfiKMPyBuhdDAfP9XFV9tbif
+dC2em8lVHykYzywiHtpHKk6ofMo3o3UiHzMHNAtb8w1RdszTXKbZ+VQ47ANagEvx
+PN7GimX2cEg3wsQJGV90bMM8CeZ+UBmFelMMErAy/sTE3nxJQsQwrWdKWx/9gzrv
+T9LMFJpKjZQaq6w/lwJcjCqb9HNn0ohmH2B6W64wTkY+eHqYQul1M6PampewDKpg
+58B+yb3KKTAPsS4BPYa8u9s10cLORf5LJBePSSExWrQv02dWEIrzdA==
+-----END RSA PRIVATE KEY-----
+";
+
+    #[test]
+    fn a_des3_legacy_key_is_decrypted_with_each_line() {
+        assert_eq!(tried("1.31", RSA_KEY_DES3_SECRET, "wrong-secret\nsecret\n"), None);
+        assert_eq!(tried("1.31", RSA_KEY_DES3_SECRET, "wrong-secret\nanother\n"), Some("error:1C800064:Provider routines::bad decrypt error:04800065:PEM routines::bad decrypt"));
+        assert_eq!(compared_after_decrypting("1.31", RSA_CERT, RSA_KEY_DES3_SECRET), None);
+        assert_eq!(compared_after_decrypting("1.24", RSA_CERT, RSA_OTHER_DES3_SECRET), OLD);
+    }
+
+    fn compared_after_decrypting(minor: &str, cert: &str, key: &str) -> Option<&'static str> {
+        at_nginx(minor, || {
+            let (name, plain) = decrypted(key.as_bytes(), &password_lines(b"wrong-secret\nsecret\n")).unwrap().unwrap();
+            mismatched(cert.as_bytes(), &name, &plain)
+        })
+    }
+
+    #[test]
+    fn a_decrypted_key_is_compared_with_the_certificate() {
+        assert_eq!(compared_after_decrypting("1.31", RSA_CERT, RSA_KEY_SECRET), None);
+        assert_eq!(compared_after_decrypting("1.31", RSA_CERT, RSA_OTHER_SECRET), NEW);
+        assert_eq!(compared_after_decrypting("1.24", RSA_CERT, RSA_OTHER_LEGACY_SECRET), OLD);
     }
 
     #[test]

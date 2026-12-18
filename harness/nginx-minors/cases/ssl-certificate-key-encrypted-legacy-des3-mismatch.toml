@@ -1,0 +1,68 @@
+conf = '''
+events { }
+http {
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/cert.pem;
+        ssl_certificate_key /etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/key.pem;
+        ssl_password_file /etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/passwords;
+    }
+}
+'''
+
+[files]
+"/etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/key.pem" = '''
+-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,12A6AFA06749B796
+
+mA2/HxF5Xj9moDn0m/smeTtL2HdZdY+lLnl1VTX604Rxt4bb5ByRJEC2V9B6H8cK
+xmLKBFXFrsVrxHTUX6T39Wzpq84o55qRv7cuDh6x9O5vl4KvBua5vjtR/Q650EbT
+FP2W/c7bbQWp+DXlk3UMO0YJ1pZimdJCu/YgH7HdSJtdFeBwN/PojEA9HnGdyaar
+rwtm/dY0kR/CLv2lbbS3t0uXw1WEb7TzFD/DuV3Tls2j1kHM14i9EnkbTmyZionb
+DwKgNYHnJQxmxroKRPfrNv/zd4yPvXtLXZge1o/Ny8Qr7ucVo+Hum111VsNiX1ky
+ak8vFYwd0Qg/xAFe+042T7yYF6QdZvwyLKHkdxs9DpqEbMPgzDbmehgLKF97RhxY
+19dC9Rj2ODGowaNMobHYngJO/a6ExwhfNRpWaw3BF185Eg13bTPGJgiGl55S39TZ
+mNjH5tC2fjIP2AzOqW9WoNmps5rTzFZeiNkECy7W4pEIdN12bcmGHVqXal64vIuF
+yK6OowdySe2ZTAzbWLJxut7otYNOqOzCZmG+qj5Yj0D0Z3QWSEte8qM+ITD/0OY3
+6WQKmPK65Rh1W++3GqVK07mYpujHEc/WM2yBzm2srXIvDE9XThmjPXAY3Ci+JVU7
+Uxr+2kTjYnFVdZkU/QmfbLBlz2uaV3jYaftwl1R/7LCn/Xk5l+PLfxCPu7SnTrUx
+wCuSRE+bBAqyxMU1ri2MeeGc+NywkIEa88drTPLHj/piRB7MWJSU/coJ2o48YQJI
+RGVg2Eg00z1iWV1AKANUzMwq3FDx6xnQhczeBMziogq6rVhuCJAz9iYQqnxm4s4x
+d+jp4Exrz8WVh42yaDWhnL7+RiHwZS4qBlhZC+VQjvL+z6KgS7K7raJsQiqz8QbD
+Uy3xwDA0JFvBRYe/bHhtWSi6nLwwwNwQg7PIpyZl/Lg4NaoTe8tjQMgjWXzdP59m
+8K9FY00xx8k5gyHWsTS5+QLMUV6Ge4VeSH4rpnLm5XL+JNdvIrvTCKCt/E2kZ2RK
+2O8S8cAmOdOP9EPC//oMZ5AGpkUHmGPtQHV4Vt2epS39VValqpze7NuvS73PQGxh
+KSEBNiBruQiwQeE+beWVjCsNGDCUM+oP4C8BzokZzgBPeh2I5Gwvt9+ZGuhr+3NA
+q9SPHF5fq9M/kDTZyokPTBHW82JAHttdOWxVu6qvtrR8330h4rwcBNYZQbkuAgkV
+wXfgvWPgAMxv18zPR1b6rjQgj41GN0RNiTWnAKiFNDTLPEEGcbQmSrvA2NoQnrmp
+ElLJmKAu1XSN1mnrobtZP9nqo9q9Py37K3hCWuMoIjduQemb8zDV51W+FeTwg6rO
+/AtaAdYVJa7i/OdQsXAI+unhKKoWjaiBUmmqc5p7wzAwEm7gL8XXTG5X7KM5gNo6
+e97IehE6XwjhDhE4AwP3Sq7ilk7GTo8FbxYD2g914hm8aAn2szjlR7LGPtf4mD3S
+Zz8HW7FDycgaM2tUZLL5e/18Zt2r6cRRmm/p7v/pB4Znmbx2+keq0k7rgpWXsD6Y
+8lzpdIBba9u1Xfj78/a2S0g68OIiRmHszT7MMRh3A3f3rhkjGQk+5A==
+-----END RSA PRIVATE KEY-----
+'''
+"/etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/cert.pem" = '''
+-----BEGIN CERTIFICATE-----
+MIIC6jCCAdKgAwIBAgIUVYSUae5QTkZFOOqtyVSsF4/Sb0UwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODEwMzcyMloYDzIxMjYx
+MTI0MTAzNzIyWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQDLa1zuBq+sOExfSA1GOhREvlljBzY0Ha31Il/vsLop
+AwrF7195deoI7i4d92hQI7VGmOsqkd3IvCBG2E14iK3eKWxdpVzNn0QzMPOQjiIV
+u6Tksut9AjlyZbyCamxJTwpYqL6FHQBJgcaRXY3CGzeOdW1uH4nnt0CSSuEWLdE5
+FR3T/bcBf/CoCjk3DDFUxZuvQKmQSQCwpCQgybH/bQf9Npp9Iz9Z43h3F7Qp83P5
+6BejPsVE7aQD7j+JVMjJDWEwMsxbeH2n93peQxCaoTHEXGhe/lOMZREzNZl93fy5
+l66dWAbOlOQbm4f1Hrwlgvbv0R8rKp6vM0GqLidU/5YvAgMBAAGjMjAwMB0GA1Ud
+DgQWBBQ3fMaiDwaCfH3G50EG/5uHPhQQFDAPBgNVHRMBAf8EBTADAQH/MA0GCSqG
+SIb3DQEBCwUAA4IBAQDKVZdGkkkIYc9RL7amMNUrvvFxF2c07KY6JGHBXoRclHdW
+r/3UuganWfGqfImPaH7EjYert7gkaI/nwtWMdhWiu0meUHB+OQoYD6IwAEHNIKC+
+vLuRyrrwnxB6OAwEuZPU5vF6lhbEelCoaBVUiP3VoSjdA4vbe3eKfeK6gLTdZ6UX
+WF2iyrJi5obBv5eSQ8u6/7ICgdoynEWS5+x/nthiz9VZdnJEAfg4d4S2oRqrjToP
+YhNPm1yKtviQzcq5chZkw1fEN+z248jA0QIs8yX+imVeU2I0lO+M3Z0to9vCBiHo
+y67CzDS0wmpEVtw2bhcpQ46anEsyYAtcSMXOuF8V
+-----END CERTIFICATE-----
+'''
+"/etc/nginx/case/ssl-certificate-key-encrypted-legacy-des3-mismatch/passwords" = '''
+secret
+'''
