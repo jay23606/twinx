@@ -4,11 +4,15 @@ const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const ED448: &[u8] = &[0x2b, 0x65, 0x71];
+const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+const P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 
 #[derive(Debug, PartialEq, Eq)]
 enum Public<'a> {
     Rsa(&'a [u8], &'a [u8]),
     Point(&'static [u8], std::borrow::Cow<'a, [u8]>),
+    Scalar(Option<&'a [u8]>, &'a [u8]),
 }
 
 pub fn no_password(key: &[u8]) -> Option<&'static str> {
@@ -51,8 +55,21 @@ pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Ve
         }
         return if refused { Err(bad_decrypt()) } else { Ok(None) }
     }
+    match legacy_cipher(key).as_deref() {
+        Some("IDEA-CBC") => return Err(if since("1.25") { "error:04800072:PEM routines::unsupported encryption" } else { "error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption" }),
+        Some("DES-CBC" | "SEED-CBC") if since("1.25") => return Err("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM"),
+        _ => {}
+    }
     let Some((name, size, iv, body)) = legacy(key) else { return Ok(None) };
     passwords.iter().find_map(|password| unpadded(size, &bytes_to_key(password, &iv[..8], size), &iv, &body)).map(|plain| Some((name, plain))).ok_or_else(legacy_bad_decrypt)
+}
+
+fn legacy_cipher(key: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(key);
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    lines.find(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).is_some_and(|n| n.ends_with(" PRIVATE KEY")))?;
+    if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
+    Some(lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?.0.to_string())
 }
 
 fn legacy(key: &[u8]) -> Option<(String, usize, Vec<u8>, Vec<u8>)> {
@@ -61,7 +78,7 @@ fn legacy(key: &[u8]) -> Option<(String, usize, Vec<u8>, Vec<u8>)> {
     let name = lines.find_map(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
     let (cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
-    let (size, block) = match cipher { "AES-128-CBC" => (16, 16), "AES-192-CBC" => (24, 16), "AES-256-CBC" => (32, 16), "DES-EDE3-CBC" => (24, 8), _ => return None };
+    let (size, block) = match cipher { "AES-128-CBC" => (16, 16), "AES-192-CBC" => (24, 16), "AES-256-CBC" => (32, 16), "DES-EDE3-CBC" => (24, 8), "DES-CBC" => (8, 8), _ => return None };
     let iv = (0..iv.len()).step_by(2).map(|i| iv.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>()?;
     if iv.len() != block { return None }
     let end = format!("-----END {name}-----");
@@ -86,6 +103,7 @@ fn unpadded(size: usize, key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>> 
     use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
     let mut buf = body.to_vec();
     match (size, iv.len()) {
+        (8, 8) => cbc::Decryptor::<des::Des>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
         (24, 8) => cbc::Decryptor::<des::TdesEde3>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
         (16, _) => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
         (24, _) => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv).ok()?.decrypt_padded::<Pkcs7>(&mut buf).ok().map(<[u8]>::to_vec),
@@ -116,15 +134,18 @@ pub fn mismatch(cert: &[u8], key: &[u8]) -> Option<&'static str> {
 
 pub fn mismatched(cert: &[u8], name: &str, key: &[u8]) -> Option<&'static str> {
     let (_, cert) = block(cert, |name| ["TRUSTED CERTIFICATE", "CERTIFICATE", "X509 CERTIFICATE"].contains(&name))?;
-    let theirs = certificate_key(&cert)?;
+    let (theirs, curve) = certificate_key(&cert)?;
     let ours = match name {
         "PRIVATE KEY" => pkcs8_key(key)?,
         "RSA PRIVATE KEY" => rsa_key(key)?,
-        "EC PRIVATE KEY" => Public::Point(EC, ec_point(key)?.into()),
+        "EC PRIVATE KEY" => ec_key(key, None)?,
         _ => return None,
     };
     let differs = match (&theirs, &ours) {
         (Public::Rsa(n, e), Public::Rsa(m, f)) => n != m || e != f,
+        (Public::Point(EC, p), Public::Scalar(named, d)) if named.is_none_or(|named| Some(named) == curve) => {
+            *p != ec_public(curve?, d, matches!(p.first(), Some(2 | 3)))?
+        }
         (Public::Point(a, p), Public::Point(b, q)) if a == b && p.len() == q.len() && (*a != EC || p.first() == q.first()) => p != q,
         _ => return None,
     };
@@ -206,7 +227,7 @@ fn rsa_public(d: &[u8]) -> Option<Public<'_>> {
     }
 }
 
-fn certificate_key(der: &[u8]) -> Option<Public<'_>> {
+fn certificate_key(der: &[u8]) -> Option<(Public<'_>, Option<&[u8]>)> {
     let cert = sequence(der)?;
     let (0x30, tbs) = *cert.first()? else { return None };
     let tbs = items(tbs)?;
@@ -215,10 +236,15 @@ fn certificate_key(der: &[u8]) -> Option<Public<'_>> {
     let spki = items(spki)?;
     let [(0x30, alg), (0x03, key)] = spki.as_slice() else { return None };
     let key = bits(key)?;
-    match algorithm(alg)? {
-        RSA => rsa_public(key),
-        other => Some(Public::Point(other, key.into())),
-    }
+    let curve = match items(alg)?.get(1) {
+        Some((0x06, oid)) => Some(*oid),
+        _ => None,
+    };
+    let public = match algorithm(alg)? {
+        RSA => rsa_public(key)?,
+        other => Public::Point(other, key.into()),
+    };
+    Some((public, curve))
 }
 
 fn rsa_key(der: &[u8]) -> Option<Public<'_>> {
@@ -229,13 +255,31 @@ fn rsa_key(der: &[u8]) -> Option<Public<'_>> {
     }
 }
 
-fn ec_point(der: &[u8]) -> Option<&[u8]> {
+fn ec_key<'a>(der: &'a [u8], named: Option<&'a [u8]>) -> Option<Public<'a>> {
     let fields = sequence(der)?;
-    let (_, public) = fields.iter().find(|(tag, _)| *tag == 0xa1)?;
-    match tlv(public)? {
-        (0x03, key, _) => bits(key),
-        _ => None,
+    let [(0x02, _), (0x04, private), rest @ ..] = fields.as_slice() else { return None };
+    if let Some((_, public)) = rest.iter().find(|(tag, _)| *tag == 0xa1) {
+        let (0x03, key, _) = tlv(public)? else { return None };
+        return Some(Public::Point(EC, bits(key)?.into()));
     }
+    let curve = match rest.iter().find(|(tag, _)| *tag == 0xa0) {
+        Some((_, params)) => match tlv(params)? {
+            (0x06, oid, _) => Some(oid),
+            _ => named,
+        },
+        None => named,
+    };
+    Some(Public::Scalar(curve, private))
+}
+
+fn ec_public(curve: &[u8], private: &[u8], compress: bool) -> Option<Vec<u8>> {
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    Some(match curve {
+        P256 => p256::SecretKey::from_slice(private).ok()?.public_key().to_sec1_point(compress).as_bytes().to_vec(),
+        P384 => p384::SecretKey::from_slice(private).ok()?.public_key().to_sec1_point(compress).as_bytes().to_vec(),
+        P521 => p521::SecretKey::from_slice(private).ok()?.public_key().to_sec1_point(compress).as_bytes().to_vec(),
+        _ => return None,
+    })
 }
 
 fn pkcs8_key(der: &[u8]) -> Option<Public<'_>> {
@@ -243,7 +287,13 @@ fn pkcs8_key(der: &[u8]) -> Option<Public<'_>> {
     let [(0x02, _), (0x30, alg), (0x04, private), rest @ ..] = fields.as_slice() else { return None };
     match algorithm(alg)? {
         RSA => rsa_key(private),
-        EC => Some(Public::Point(EC, ec_point(private)?.into())),
+        EC => {
+            let named = match items(alg)?.get(1) {
+                Some((0x06, oid)) => Some(*oid),
+                _ => None,
+            };
+            ec_key(private, named)
+        }
         other => match rest.iter().find(|(tag, _)| *tag == 0x81) {
             Some((_, public)) => Some(Public::Point(other, bits(public)?.into())),
             None if other == ED25519 => Some(Public::Point(ED25519, ed25519_public(private)?.into())),
@@ -389,6 +439,79 @@ MC4CAQAwBQYDK2VwBCIEIN7DIa1RcX//73Co4jCD8JXYrCVvK/oAslATR4TMr0cF
 MC4CAQAwBQYDK2VwBCIEICKwfP/pusuLxsI79QFycsqsoRqx33egqimt/zTISC48
 -----END PRIVATE KEY-----
 ";
+    const EC_NO_PUBLIC: &str = "-----BEGIN EC PRIVATE KEY-----
+MDECAQEEICOSrSG6MMvAXA91lzKIpuj1UYzuxu1v/keUzXhCPUQMoAoGCCqGSM49
+AwEH
+-----END EC PRIVATE KEY-----
+";
+    const EC_OTHER_NO_PUBLIC: &str = "-----BEGIN EC PRIVATE KEY-----
+MDECAQEEIP2DHq3hMJUcxTxU7fPErAgLh3uzyFSyxFUYEYpnDOWmoAoGCCqGSM49
+AwEH
+-----END EC PRIVATE KEY-----
+";
+    const P384_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBmTCCAR+gAwIBAgIUEl+EanZMKySYHchuXk9V10EmFIgwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODEwNDIxMFoXDTM2MTIxNTEw
+NDIxMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MHYwEAYHKoZIzj0CAQYFK4EEACID
+YgAEcSgTIQi/oDx0MSpL9nQ8hSV17j7tUvbcWU2VbxH+X+xo5yULjcOtrCe/How8
+9gAOBhmeTOs+0CI2TxEjzd/ENIUcSbEVD1GEn4ArjTYdw6SLW2L70FpSqkwEWTLJ
+kjaNozIwMDAdBgNVHQ4EFgQUfwUAvLuWi92qrRv6Xv0vxcwrEMYwDwYDVR0TAQH/
+BAUwAwEB/zAKBggqhkjOPQQDAgNoADBlAjEAkBK4ohw9iawPuQXCY+nNBpf9UXb0
+hwedybYC7a7VnZSDqsv0h4zrHd0NhcLEBkHbAjBwOnWTO+799LMC9WC9hltaDJgR
+GgU17VBD6nEolA+tOflBfLefbGHMuZxNUuIU16w=
+-----END CERTIFICATE-----
+";
+    const P384_NO_PUBLIC: &str = "-----BEGIN EC PRIVATE KEY-----
+MD4CAQEEMLyjflzYXC5y0k8/83rqAR1FP+qr0xinJHVcQzUsP3LkmrTWMya5ePUc
+LC83Ymydr6AHBgUrgQQAIg==
+-----END EC PRIVATE KEY-----
+";
+    const P521_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIB4zCCAUWgAwIBAgIUJYLhDBnjEwllLqMQkovRNst9xX4wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODEwNDIxMFoXDTM2MTIxNTEw
+NDIxMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIGbMBAGByqGSM49AgEGBSuBBAAj
+A4GGAAQA/e3YPWeeLJ6wjEi+ZYPHRRfu323Xp/BiozLX0IsUyAjTjZgbhvn1OzUm
+jTCmps94Y64tHZripz/d9/MRe9FUhyEB9lnuVkTCh2Nv57UYNVwbjL8CVlN629BG
+Ze0+xETpcfjk0JMxfikTcOg0WlWBwVDfmTwAO6EkwrUcpUbmspzLzVijMjAwMB0G
+A1UdDgQWBBTiJ3UCxWaJbe9IUiXFCjRTC6+/ljAPBgNVHRMBAf8EBTADAQH/MAoG
+CCqGSM49BAMCA4GLADCBhwJCAP6qNIFvcpCVKpPPjGBSBwwAmSWSMJaDw0ELIcmT
+BunUoxKVkES6mEV9H6ulkl3rzcgqjwZazxuuLeuy7nuIz/pTAkEJBFu+5Y49ettZ
+4I3HIAOpaRqNZZ5JszOv8cqQD0bvB+JcW0epRt3jwzTLnZEHHRG65YO3D8/maB/k
+5r+NsM/0JQ==
+-----END CERTIFICATE-----
+";
+    const P521_NO_PUBLIC: &str = "-----BEGIN EC PRIVATE KEY-----
+MFACAQEEQgH2eop2esgElphGU3MAh/wSOurKZYK2v5AVoxsAlyAgmyogEUq7ucXQ
+Swr27b85sUvzBYEzuOfYRysbIYJnsYGWeKAHBgUrgQQAIw==
+-----END EC PRIVATE KEY-----
+";
+    const EC_DES_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-CBC,297EF0155992A214
+
+hwhcaVmsm0XT4ntgMouZ1Mzz/m+RS2MPvT/Q2CTfVgguPCsgAHdCfImRFXEBBrLp
+isUxkBmlX7VIh/iN8nzUfHcNMan0CIqtbnLMvbi4g/FqDuJzsJ3sqcTkmzB7iB88
+4Y552bPHit+KgwnYrnVmUolV8mkHfSUApkLrhhp3gPE=
+-----END EC PRIVATE KEY-----
+";
+    const EC_IDEA_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: IDEA-CBC,5C329CEF75568DB0
+
+A1baSyfgU+cMLOGQ3oE6mmfeUceJHhtPC1AbmxE4AefAqSrQ7wwduOXGfJQkMbR6
+xof1pMEEpHaFM1kbG1bSqubuuBBeRGwtlgT1cyixAv6yb5cUfDH8cegTBTNbrvft
+QLemF5RMel56qd6z4+PcHxNHvXgAqm6eXMKbYLS7wzQ=
+-----END EC PRIVATE KEY-----
+";
+    const EC_SEED_SECRET: &str = "-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: SEED-CBC,3F22791F5610826455999834198140C2
+
+CAdGOrgDTjljVEryncUJl1z1JZDkVjQM5yQzTz2FghwysCGjr6zhh6zxZ/gETueL
+PuW5av4VshAf2s9SsuMcia5GyQiSIam+jtcNmg7Xxu5VBIroXUdBMOa3gLWR4sQi
+OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
+-----END EC PRIVATE KEY-----
+";
     const OLD: Option<&str> = Some("error:0B080074:x509 certificate routines:X509_check_private_key:key values mismatch");
     const NEW: Option<&str> = Some("error:05800074:x509 certificate routines::key values mismatch");
 
@@ -406,6 +529,17 @@ MC4CAQAwBQYDK2VwBCIEICKwfP/pusuLxsI79QFycsqsoRqx33egqimt/zTISC48
         assert_eq!(compared("1.24", EC_CERT, EC_KEY), None);
         assert_eq!(compared("1.24", EC_CERT, EC_OTHER), OLD);
         assert_eq!(compared("1.27", EC_CERT, EC_OTHER), NEW);
+    }
+
+    #[test]
+    fn ec_keys_without_the_public_point_are_derived_from_the_scalar() {
+        assert_eq!(compared("1.24", EC_CERT, EC_NO_PUBLIC), None);
+        assert_eq!(compared("1.24", EC_CERT, EC_OTHER_NO_PUBLIC), OLD);
+        assert_eq!(compared("1.27", EC_CERT, EC_OTHER_NO_PUBLIC), NEW);
+        assert_eq!(compared("1.28", P384_CERT, P384_NO_PUBLIC), None);
+        assert_eq!(compared("1.28", P521_CERT, P521_NO_PUBLIC), None);
+        assert_eq!(compared("1.28", P521_CERT, EC_NO_PUBLIC), None);
+        assert_eq!(compared("1.28", RSA_CERT, EC_NO_PUBLIC), None);
     }
 
     #[test]
@@ -632,6 +766,18 @@ T9LMFJpKjZQaq6w/lwJcjCqb9HNn0ohmH2B6W64wTkY+eHqYQul1M6PampewDKpg
         assert_eq!(compared_after_decrypting("1.31", RSA_CERT, RSA_KEY_SECRET), None);
         assert_eq!(compared_after_decrypting("1.31", RSA_CERT, RSA_OTHER_SECRET), NEW);
         assert_eq!(compared_after_decrypting("1.24", RSA_CERT, RSA_OTHER_LEGACY_SECRET), OLD);
+    }
+
+    #[test]
+    fn legacy_des_seed_and_idea_keys_are_read_as_each_minor_reads_them() {
+        let decoder = Some("error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM");
+        assert_eq!(tried("1.24", EC_DES_SECRET, "secret"), None);
+        assert_eq!(tried("1.24", EC_DES_SECRET, "wrong-secret"), Some("error:06065064:digital envelope routines:EVP_DecryptFinal_ex:bad decrypt error:0906A065:PEM routines:PEM_do_header:bad decrypt"));
+        assert_eq!(tried("1.25", EC_DES_SECRET, "secret"), decoder);
+        assert_eq!(tried("1.31", EC_SEED_SECRET, "secret"), decoder);
+        assert_eq!(tried("1.24", EC_SEED_SECRET, "secret"), None);
+        assert_eq!(tried("1.18", EC_IDEA_SECRET, "secret"), Some("error:0906B072:PEM routines:PEM_get_EVP_CIPHER_INFO:unsupported encryption"));
+        assert_eq!(tried("1.28", EC_IDEA_SECRET, "secret"), Some("error:04800072:PEM routines::unsupported encryption"));
     }
 
     #[test]
