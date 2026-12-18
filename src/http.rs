@@ -1063,6 +1063,7 @@ pub(crate) struct Response {
     body: Vec<u8>,
     cached: Option<Arc<Vec<u8>>>,
     file: Option<Box<FileBody>>,
+    from_cache: bool,
     vary: bool,
     tunnel: Option<Box<(Stream, String)>>,
     generated: bool,
@@ -1156,11 +1157,36 @@ impl FileBody {
     }
 }
 
+fn from_cache(body: Arc<Vec<u8>>, source: Option<Arc<crate::cache::Source>>) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
+    let Some(source) = source else { return (Some(body), None) };
+    let (start, len, path) = (source.start, source.len, source.path.clone());
+    let file = match Arc::try_unwrap(source) { Ok(s) => Ok(s.file), Err(s) => s.file.try_clone() };
+    match file {
+        Ok(file) => (None, Some(Box::new(FileBody { file, path, start, len, coder: None, directio: 0 }))),
+        Err(_) => (None, None),
+    }
+}
+
 fn load(r: &Request, level: &Level, resp: &mut Response) {
-    let Some(file) = resp.file.take() else { return };
+    let Some(mut file) = resp.file.take() else { return };
     let mut body = Vec::with_capacity(file.len as usize);
-    if (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level))) { resp.body = body; return }
-    resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None }));
+    let read = (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level)));
+    let coded = match file.coder.as_mut() { Some(coder) if read => code_whole(coder, &body), _ => Some(body) };
+    match coded.filter(|_| read) {
+        Some(body) => resp.body = body,
+        None => resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None })),
+    }
+}
+
+fn code_whole(coder: &mut Coder, data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let all = coder.code(data, false, false).ok()?;
+        if all { coder.end().ok()?; }
+        out.extend_from_slice(coder.ready());
+        coder.written();
+        if all { return Some(out) }
+    }
 }
 
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
@@ -1482,7 +1508,7 @@ fn held_up(level: &Level, resp: &Response) -> Option<(Duration, usize)> {
     let (buffers, max, ..) = buffering(level, resp);
     let wait = match (resp.fastcgi, level.scgi) { (true, _) => level.fastcgi_read_timeout, (_, true) => level.scgi_timeouts[1], _ if level.uwsgi => level.uwsgi_timeouts[1], _ => level.proxy_read_timeout };
     let memory = buffers.0 * buffers.1;
-    (level.ssi_ignore_recycled_buffers && resp.proxied && !resp.unbuffered && resp.cached.is_none() && resp.cut.is_none() && max == 0 && resp.bytes().len() > memory).then_some((wait, memory))
+    (level.ssi_ignore_recycled_buffers && resp.proxied && !resp.unbuffered && !resp.from_cache && resp.cut.is_none() && max == 0 && resp.bytes().len() > memory).then_some((wait, memory))
 }
 
 fn note(resp: &mut Response, rest: &Rest, read: usize) {
@@ -2497,8 +2523,8 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     let any_set = |t: &[Template]| t.iter().any(|t| !matches!(t.render(r, &Sent::default()).as_str(), "" | "0"));
     let bypass = zone.is_some() && any_set(&level.fastcgi_cache_bypass);
     let noted = |status| { if zone.is_some() { *r.shared.cache_status.lock().unwrap() = Some(status); } };
-    if let Some(e) = zone.filter(|_| !bypass).and_then(|z| z.get(&key)) { noted("HIT"); return fastcgi_hit(e) }
-    let stale = zone.filter(|_| !bypass).and_then(|z| z.stale(&key));
+    if let Some(e) = zone.filter(|_| !bypass).and_then(|z| z.get_open(&key)) { noted("HIT"); return fastcgi_hit(e) }
+    let stale = zone.filter(|_| !bypass).and_then(|z| z.stale_open(&key));
     let updating = |e: &crate::cache::Entry| e.updating() || level.fastcgi_cache_use_stale.iter().any(|c| c == "updating");
     let refresh = zone.filter(|_| stale.is_some() && !r.shared.updater).map(|z| z.refresh(&key));
     if let Some(e) = stale.clone().filter(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return fastcgi_hit(e) }
@@ -2519,7 +2545,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
         Some(z) => Some(z.lock(&key, level.fastcgi_cache_lock_timeout, level.fastcgi_cache_lock_age).await),
         None => None,
     };
-    if let Some(e) = zone.filter(|_| locked.is_some()).and_then(|z| z.get(&key)) { noted("HIT"); return fastcgi_hit(e) }
+    if let Some(e) = zone.filter(|_| locked.is_some()).and_then(|z| z.get_open(&key)) { noted("HIT"); return fastcgi_hit(e) }
     let scarce = zone.is_some() && !bypass && uses < level.fastcgi_cache_min_uses;
     let far = zone.is_some() && !bypass && !scarce && !range_cacheable(r, level.fastcgi_cache_max_range_offset);
     let revalidate = stale.as_ref().filter(|_| level.fastcgi_cache_revalidate && !scarce && !far);
@@ -2542,7 +2568,7 @@ fn fastcgi_hidden(level: &Level, name: &str) -> bool {
 }
 
 fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) {
-    let Some(to) = level.fastcgi_store.as_ref().filter(|_| level.fastcgi_cache.is_none() && r.method == "GET" && resp.status == 200 && resp.internal.is_none() && !resp.unbuffered && !resp.generated && resp.cached.is_none()) else { return };
+    let Some(to) = level.fastcgi_store.as_ref().filter(|_| level.fastcgi_cache.is_none() && r.method == "GET" && resp.status == 200 && resp.internal.is_none() && !resp.unbuffered && !resp.generated && !resp.from_cache) else { return };
     let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
     let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
     let store = Store::file(StoreFile { path, temp: (level.fastcgi_temp_path.clone(), level.fastcgi_temp_levels.clone()), access: level.fastcgi_store_access, mtime });
@@ -2550,7 +2576,8 @@ fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) 
 }
 
 fn fastcgi_hit(e: crate::cache::Entry) -> Response {
-    Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), upstream: e.upstream, fastcgi: true, ..Response::default() }
+    let (cached, file) = from_cache(e.body, e.source);
+    Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached, file, from_cache: true, upstream: e.upstream, fastcgi: true, ..Response::default() }
 }
 
 struct Seen { addrs: Vec<String>, statuses: Vec<String>, times: Vec<[Option<u128>; 3]>, bytes: Vec<[u64; 3]>, start: Instant }
@@ -4614,17 +4641,18 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let hit = |e: crate::cache::Entry| {
         let status_line = e.line.map(|l| Box::new(crate::vars::bytes(&l).into_boxed_slice()));
-        let mut resp = Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), proxied: true, proxy_host: Some(host.clone()), status_line, upstream: e.upstream, ..Response::default() };
+        let (cached, file) = from_cache(e.body, e.source);
+        let mut resp = Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached, file, from_cache: true, proxied: true, proxy_host: Some(host.clone()), status_line, upstream: e.upstream, ..Response::default() };
         location_headers(r, level, &mut resp);
-        if let Some(n) = e.length.filter(|&n| n != resp.bytes().len()) { resp.told = Some(Some(n)); }
+        if let Some(n) = e.length.filter(|&n| n != resp.len()) { load(r, level, &mut resp); resp.told = Some(Some(n)); }
         resp.unknown_length = e.length.is_none();
         if level.proxy_force_ranges || has_header(&resp, "accept-ranges") { allow_ranges(&mut resp, false, e.length.is_some()); }
         if let Some(rate) = resp.upstream.iter().filter(|_| !ignored("x-accel-limit-rate")).find(|h| h.0.eq_ignore_ascii_case("x-accel-limit-rate")).and_then(|h| h.1.parse().ok()) { r.shared.limit_rate.set(rate); }
         resp
     };
     let noted = |status| { if cache.is_some() { *r.shared.cache_status.lock().unwrap() = Some(status); } };
-    if let Some(e) = cache.filter(|_| !bypass).and_then(|z| z.get(&key)) { noted("HIT"); return hit(e) }
-    let stale = cache.filter(|_| !bypass).and_then(|z| z.stale(&key));
+    if let Some(e) = cache.filter(|_| !bypass).and_then(|z| z.get_open(&key)) { noted("HIT"); return hit(e) }
+    let stale = cache.filter(|_| !bypass).and_then(|z| z.stale_open(&key));
     let updating = |e: &crate::cache::Entry| e.updating() || level.proxy_cache_use_stale.iter().any(|c| c == "updating");
     let refresh = cache.filter(|_| stale.is_some() && !r.shared.updater).map(|z| z.refresh(&key));
     if let Some(e) = stale.clone().filter(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return hit(e) }
@@ -4645,7 +4673,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         Some(zone) => Some(zone.lock(&key, level.proxy_cache_lock_timeout, level.proxy_cache_lock_age).await),
         None => None,
     };
-    if let Some(e) = cache.filter(|_| locked.is_some()).and_then(|z| z.get(&key)) { noted("HIT"); return hit(e) }
+    if let Some(e) = cache.filter(|_| locked.is_some()).and_then(|z| z.get_open(&key)) { noted("HIT"); return hit(e) }
     let scarce = cache.is_some() && !bypass && uses < level.proxy_cache_min_uses;
     let far = cache.is_some() && !bypass && !scarce && !range_cacheable(r, level.proxy_cache_max_range_offset);
     let cacheable = cache.is_some() && !bypass && !scarce && !far && !matches!(locked, Some(None));
@@ -10206,6 +10234,21 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let mut resp = Response { ranges: false, ..file() };
         range(&request("GET / HTTP/1.0\nRange: bytes=1-2\n\n").1, &Level::default(), &mut resp);
         assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn ranges_of_a_recoded_file_are_recoded() {
+        let path = std::env::temp_dir().join(format!("twinx-recoded-range-{}", std::process::id()));
+        std::fs::write(&path, b"X000XXXXXXX001XXXXXX").unwrap();
+        let mut table: [u8; 256] = std::array::from_fn(|i| i as u8);
+        table[usize::from(b'X')] = b'Y';
+        let coder = Some(Box::new(Coder::recode(&table)));
+        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap(), path: path.clone(), start: 0, len: 20, coder, directio: 0 }));
+        let mut resp = Response { status: 200, ranges: true, file, ..Response::default() };
+        range(&request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1, &Level::default(), &mut resp);
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        assert!(resp.status == 206 && body.contains("\r\n\r\nY000YYYYYY\r\n") && body.contains("\r\n\r\nY001YYYYYY\r\n"), "{body}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
