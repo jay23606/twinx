@@ -12,7 +12,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 CASES = HERE / "cases"
 CERTS = {"/certs/cert.pem": "cert.pem", "/certs/key.pem": "key.pem"}
 EMERG = re.compile(r"\[emerg\] (.*?)(?: in /cases/[^ ]+:\d+)?$")
-LOGGED = re.compile(r"\[(emerg|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
+LOGGED = re.compile(r"\[(emerg|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
@@ -50,8 +50,9 @@ def logged(output, name):
     return found
 
 
-def placed(said):
-    return (said["message"], said.get("file"), said.get("line"))
+def placed(said, name):
+    file = said.get("file")
+    return (said["message"], file.removeprefix(f"/cases/{name}/") if file else file, said.get("line"))
 
 
 def shown(said):
@@ -67,10 +68,10 @@ def details(name, nginx_ok, nginx_out, answer):
         error = answer.get("error")
         if first and not error:
             found.append(("message", shown(first), "refused with no message"))
-        elif first and error and error["message"] == first[0] and placed(error)[1:] != first[1:]:
-            found.append(("line", shown(first), shown(placed(error))))
-    nginx_warned = {tuple(rest) for level, *rest in lines if level in ("warn", "notice")}
-    twinx_warned = {placed(w) for key in ("warnings", "conflicts", "ignored") for w in answer.get(key, [])}
+        elif first and error and error["message"] == first[0] and placed(error, name)[1:] != first[1:]:
+            found.append(("line", shown(first), shown(placed(error, name))))
+    nginx_warned = {tuple(rest) for level, *rest in lines if level in ("error", "warn", "notice")}
+    twinx_warned = {placed(w, name) for key in ("warnings", "conflicts", "ignored") for w in answer.get(key, [])}
     if nginx_warned != twinx_warned:
         found.append(("warnings", "; ".join(sorted(map(shown, nginx_warned - twinx_warned))) or "-",
                       "; ".join(sorted(map(shown, twinx_warned - nginx_warned))) or "-"))
