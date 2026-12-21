@@ -707,6 +707,21 @@ mod tests {
     }
 
     #[test]
+    fn a_map_hash_error_comes_before_a_buffer_error_at_the_end_of_http() {
+        let buffers = "server {\nlisten 8080;\nlocation / { proxy_pass http://127.0.0.1:9000; proxy_buffer_size 64k; proxy_buffers 2 4k; }\n}\n";
+        let map = format!("map_hash_bucket_size 32;\nmap $host $x {{ {} 1; }}\n", "e".repeat(62));
+        for text in [format!("{buffers}{map}"), format!("{map}{buffers}")] {
+            let report = checked(&text, Vec::new());
+            assert_eq!(report.error.map(|e| e.message).as_deref(), Some("could not build map_hash, you should increase map_hash_bucket_size: 64"));
+        }
+        let site = checked(&format!("variables_hash_max_size 0;\n{buffers}"), Vec::new());
+        assert_eq!(site.error.map(|e| (e.message, e.at)), Some(("\"proxy_busy_buffers_size\" must be less than the size of all \"proxy_buffers\" minus one buffer".to_string(), None)));
+        let report = checked(&format!("events {{ }}\nhttp {{\nvariables_hash_max_size 0;\n{buffers}}}\n"), Vec::new());
+        let error = report.error.unwrap();
+        assert_eq!((error.message.as_str(), error.at), ("\"proxy_busy_buffers_size\" must be less than the size of all \"proxy_buffers\" minus one buffer", Some(("/c/t.conf".to_string(), 8))));
+    }
+
+    #[test]
     fn geo_volatile_follows_the_chosen_minor() {
         let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
         for text in ["geo $g {\nvolatile;\n}\nserver {\nlisten 8080;\n}\n", "stream {\ngeo $g {\nvolatile;\n}\nserver {\nlisten 9000;\nreturn $g;\n}\n}\n"] {
