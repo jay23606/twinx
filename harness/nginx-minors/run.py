@@ -343,7 +343,11 @@ def tls(sock, sni):
 
 
 def send(ip, data, unix=None, sni=None):
-    with tls(connect(ip, unix), sni) as s:
+    try:
+        secured = tls(connect(ip, unix), sni)
+    except ssl.SSLError as e:
+        return f"handshake alert {(e.reason or '').removeprefix('TLSV1_').removeprefix('SSLV3_ALERT_').lower()}"
+    with secured as s:
         s.sendall(data)
         out = b""
         try:
@@ -402,6 +406,8 @@ def captures(answer, r):
 def twinx_answer(answer, conf, r):
     if answer.get("error"):
         return "error " + answer["error"]["message"]
+    if answer.get("handshake"):
+        return f"handshake alert {answer['handshake']}"
     if answer.get("status") is not None:
         return f"status {answer['status']}"
     followed = answer.get("answer")
