@@ -100,6 +100,8 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
+    let counted = if h2 { ask.headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("cookie")).count() } else { headers.len() };
+    if crate::nginx_version::since("1.29") && counted > server.level.max_headers as usize { return Ok(Err(400)) }
     if h2 && !speaks(server) { return Ok(Err(421)) }
     let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(route::named(config, on, Some(s), &steps), Ok(Some(_))));
     if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
@@ -302,6 +304,24 @@ mod tests {
         }
         assert_eq!(status("1.27", &h2(true, Some("a"))), Err(400));
         assert_eq!(status("1.28", &h2(true, Some("a"))), Ok("t:3".into()));
+    }
+
+    #[test]
+    fn more_header_lines_than_max_headers_give_400_from_1_29() {
+        let a = accepted("max_headers 3;\nserver { listen 80 http2; server_name a; }");
+        let with = |n: usize, version: &str, cookies: usize| Ask { version: version.into(), headers: (0..n).map(|i| (format!("X-{i}"), "1".into())).chain((0..cookies).map(|_| ("Cookie".into(), "a=b".into()))).collect(), ..ask("a", "GET", "/") };
+        let status = |minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, r).unwrap().err());
+        assert_eq!(status("1.31", &with(2, "HTTP/1.1", 0)), None);
+        assert_eq!(status("1.31", &with(3, "HTTP/1.1", 0)), Some(400));
+        assert_eq!(status("1.29", &with(3, "HTTP/1.1", 0)), Some(400));
+        assert_eq!(status("1.28", &with(3, "HTTP/1.1", 0)), None);
+        assert_eq!(status("1.31", &with(3, "HTTP/2.0", 0)), None);
+        assert_eq!(status("1.31", &with(3, "HTTP/2.0", 5)), None);
+        assert_eq!(status("1.31", &with(4, "HTTP/2.0", 0)), Some(400));
+        let off = accepted("max_headers 3;\nserver { listen 80; server_name b; http2 on; }\nserver { listen 80; server_name a; }");
+        let off_status = |r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.31").unwrap()), || choose(&off.config, r).unwrap().err());
+        assert_eq!(off_status(&with(3, "HTTP/2.0", 0)), Some(421));
+        assert_eq!(off_status(&with(4, "HTTP/2.0", 0)), Some(400));
     }
 
     #[test]
