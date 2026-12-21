@@ -77,6 +77,8 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let to = Head { method: &mut method, uri: &mut uri, target: &mut target, line: &mut line, headers: &mut headers, host: &mut host };
     let h2 = ask.version == "HTTP/2.0";
     let host_header = ask.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
+    let speaks = |s: &ReadServer| s.level.http2 || config.servers.iter().any(|o| o.http2.contains(on));
+    if h2 && !speaks(route::default_server(config, on)) { return Ok(Err(400)) }
     if h2 && let Err(status) = h2_hop(&ask.headers) { return Ok(Err(status)) }
     if h2 && let Err(status) = authority(ask.host_header.then_some(ask.authority.as_str()), host_header) { return Ok(Err(status)) }
     let head = head(ask);
@@ -84,6 +86,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let steps = Default::default();
     let Ok(found) = route::named(config, on, host.as_deref(), &steps) else { return Ok(Err(500)) };
     let server = found.as_ref().map_or_else(|| route::default_server(config, on), |f| f.0);
+    if h2 && !speaks(server) { return Ok(Err(421)) }
     let sni = ask.sni.as_deref().and_then(crate::request::valid_host).filter(|s| matches!(route::named(config, on, Some(s), &steps), Ok(Some(_))));
     if sni.is_some_and(|s| host.as_deref().unwrap_or("") != s) && server.level.ssl_verify_client > 0 { return Ok(Err(421)) }
     let tried = std::cell::RefCell::new(Vec::new());
@@ -243,7 +246,7 @@ mod tests {
 
     #[test]
     fn http2_authority_and_host_rules_follow_the_minor() {
-        let a = accepted("server { listen 80; server_name a; }\nserver { listen 80 default_server; server_name b; }");
+        let a = accepted("server { listen 80 http2; server_name a; }\nserver { listen 80 default_server; server_name b; }");
         let h2 = |authority: bool, host: Option<&str>| Ask { version: "HTTP/2.0".into(), host_header: authority, headers: host.map(|h| vec![("Host".into(), h.into())]).unwrap_or_default(), ..ask("a", "GET", "/") };
         let status = |minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, r).unwrap().map(|c| c.server.at.clone()));
         for minor in ["1.18", "1.27", "1.28", "1.31"] {
@@ -258,8 +261,27 @@ mod tests {
     }
 
     #[test]
+    fn http2_is_accepted_by_the_address_or_by_the_server() {
+        let h2 = |host: &str| Ask { version: "HTTP/2.0".into(), ..ask(host, "GET", "/") };
+        let status = |text: &str, host: &str| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.31").unwrap()), || { let a = accepted(text); choose(&a.config, &h2(host)).unwrap().map(|c| c.server.at.clone()) });
+        let plain = "server { listen 80; server_name a; }\nserver { listen 80; server_name b; }";
+        assert_eq!(status(plain, "a"), Err(400));
+        assert_eq!(status(plain, "b"), Err(400));
+        let first = "server { listen 80; server_name a; http2 on; }\nserver { listen 80; server_name b; }";
+        assert_eq!(status(first, "a"), Ok("t:3".into()));
+        assert_eq!(status(first, "b"), Err(421));
+        let second = "server { listen 80; server_name a; }\nserver { listen 80; server_name b; http2 on; }";
+        assert_eq!(status(second, "b"), Err(400));
+        let all = "http2 on;\nserver { listen 80; server_name a; }\nserver { listen 80; server_name b; http2 off; }";
+        assert_eq!(status(all, "a"), Ok("t:4".into()));
+        assert_eq!(status(all, "b"), Err(421));
+        let address = "server { listen 80; server_name a; http2 off; }\nserver { listen 80 http2; server_name b; }";
+        assert_eq!(status(address, "a"), Ok("t:3".into()));
+    }
+
+    #[test]
     fn http2_hop_by_hop_headers_give_400_from_1_31() {
-        let a = accepted("server { listen 80; server_name a; }");
+        let a = accepted("server { listen 80 http2; server_name a; }");
         let h2 = |method: &str, name: &str, value: &str| Ask { version: "HTTP/2.0".into(), headers: vec![(name.into(), value.into())], ..ask("a", method, "/") };
         let status = |minor: &str, r: &Ask| crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find(minor).unwrap()), || choose(&a.config, r).unwrap().map(|c| c.server.at.clone()));
         for minor in ["1.18", "1.30"] {
