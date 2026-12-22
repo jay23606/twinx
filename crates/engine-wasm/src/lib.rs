@@ -12,6 +12,7 @@ use twinx_engine::explain::{self, Ask, Chosen, ChosenStream, Connect, Setting};
 use twinx_engine::follow::{self, Answer, Step};
 use twinx_engine::location::error_page_for;
 use twinx_engine::piece::Piece;
+use twinx_engine::server_name::ServerName;
 use twinx_engine::script;
 use twinx_engine::host::Host;
 use twinx_engine::nginx_directives::{Args, Context};
@@ -454,7 +455,7 @@ pub fn read_mtimes(json: &str) -> Option<BTreeMap<String, i64>> {
 
 pub enum Request {
     Http(Ask),
-    Stream(Connect, Option<String>),
+    Stream(Connect),
     Mail(Connect),
 }
 
@@ -497,7 +498,7 @@ pub fn read_request(json: &str) -> Result<Request, String> {
         };
         if let Some(path) = unix.as_deref().filter(|p| p.is_empty() || p.contains('\0')) { return Err(format!("invalid unix socket path \"{path}\" in the request")) }
         if [&host].into_iter().chain(&sni).any(|s| broken(s)) { return Err("line break in the request".into()) }
-        return Ok(Request::Stream(Connect { host, port, unix, udp: udp.unwrap_or(false) }, sni))
+        return Ok(Request::Stream(Connect { host, port, unix, udp: udp.unwrap_or(false), sni }))
     }
     if scheme.as_deref() == Some("mail") {
         if let Some(name) = http_only.or(not_mail) { return Err(format!("\"{name}\" is not allowed in a request with scheme \"mail\"")) }
@@ -505,7 +506,7 @@ pub fn read_request(json: &str) -> Result<Request, String> {
             return Err("request with scheme \"mail\" must be an object with scheme, host and port".into())
         };
         if broken(&host) { return Err("line break in the request".into()) }
-        return Ok(Request::Mail(Connect { host, port, unix: None, udp: false }))
+        return Ok(Request::Mail(Connect { host, port, unix: None, udp: false, sni: None }))
     }
     let (Some(()), Some(scheme), Some(host), Some(method), Some(target), None) = (read, scheme, host, method, path, udp) else {
         return Err("request must be an object with scheme, host, method and path, and perhaps port, unix, headers, version, host_header, authority, files, sni and resumed_hostname".into())
@@ -890,18 +891,17 @@ fn stream_listen<'a>(s: &'a StreamRead, to: &Connect) -> &'a [Socket] {
     if to.udp { &s.server.udp_listen } else { &s.server.listen }
 }
 
-fn stream_not_evaluated(servers: &[StreamRead], c: &ChosenStream<'_>, to: &Connect, sni: bool) -> Vec<Setting> {
+fn stream_not_evaluated(servers: &[StreamRead], c: &ChosenStream<'_>, to: &Connect) -> Vec<Setting> {
     let written = |name: &'static str| c.server.written.iter().filter(move |(n, _)| *n == name).map(|(n, w)| Setting { name: n, value: w.value.clone(), at: Some(w.at.clone()) });
     let mut out = Vec::new();
     if nginx_version::since("1.25") && !to.udp {
         let ssl = servers.iter().any(|s| s.server.ssl_listen.contains(c.on));
         let preread = c.server.level.preread;
         let named = || servers.iter().filter(|s| !core::ptr::eq(*s, c.server) && !s.names.is_empty() && stream_listen(s, to).contains(c.on));
-        if sni && (ssl || preread) {
+        if to.sni.is_some() && !ssl && preread {
             out.extend(named().map(|s| Setting { name: "server_name", value: s.names.iter().map(explain::name).collect::<Vec<_>>().join(" "), at: Some(s.at.clone()) }));
         }
         if ssl && preread && named().next().is_some() { out.extend(written("ssl_preread")) }
-        if ssl && c.server.level.tls.reject_handshake { out.push(Setting { name: "ssl_reject_handshake", value: "on".into(), at: Some(c.server.at.clone()) }) }
     }
     out.extend(written("pass"));
     if stream_text(c.server).is_none() { out.extend(written("return")) }
@@ -912,11 +912,12 @@ fn stream_text(s: &StreamRead) -> Option<String> {
     s.level.ret.as_ref()?.iter().map(|p| match p { Piece::Text(t) => Some(t.as_str()), Piece::Var(_) => None }).collect()
 }
 
-fn connected_json(at: &str, on: &Socket, default_at: Option<&str>, settings: &[Setting]) -> String {
+fn connected_json(at: &str, on: &Socket, reason: &str, named: Option<&ServerName>, default_at: Option<&str>, settings: &[Setting]) -> String {
     format!(
-        "\"server\":{{{},\"reason\":{},\"name\":null,\"address\":{},\"default_at\":{}}},\"location\":null,\"settings\":[{}]",
+        "\"server\":{{{},\"reason\":{},\"name\":{},\"address\":{},\"default_at\":{}}},\"location\":null,\"settings\":[{}]",
         place_json(Some(at)),
-        quote(if default_at.is_some() { "default_server" } else { "first" }),
+        quote(reason),
+        named.map_or("null".into(), |n| quote(&explain::name(n))),
         Some(on).filter(|a| !a.is_stand_in()).map_or("null".into(), |a| quote(&a.to_string())),
         default_at.map_or("null".into(), |at| format!("{{{}}}", place_json(Some(at)))),
         settings_json(settings)
@@ -929,20 +930,21 @@ fn mail_json(servers: &[MailRead], to: &Connect, notes: &[Note], unread: bool) -
         Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
     };
     let addresses = servers.iter().flat_map(|s| &s.server.listen).any(|a| a.port() == to.port && Socket::from(*a) != c.on && Socket::from(*a).is_stand_in());
-    answer(None, notes, None, None, &connected_json(&c.server.at, &c.on, None, &c.settings()), &[], UNFOLLOWED, unread || addresses)
+    answer(None, notes, None, None, &connected_json(&c.server.at, &c.on, "first", None, None, &c.settings()), &[], UNFOLLOWED, unread || addresses)
 }
 
-fn stream_json(servers: &[StreamRead], to: &Connect, sni: bool, notes: &[Note], unread: bool) -> String {
+fn stream_json(servers: &[StreamRead], to: &Connect, notes: &[Note], unread: bool) -> String {
     let c = match explain::choose_stream(servers, to) {
         Ok(c) => c,
         Err(e) => return answer(Some(&Said { message: e, at: None }), notes, None, None, NOTHING, &[], UNFOLLOWED, unread),
     };
+    let addresses = to.unix.is_none() && servers.iter().flat_map(|s| stream_listen(s, to)).any(|a| a.is_stand_in() && a != c.on && matches!(a, Socket::Inet(a) if a.port() == to.port));
+    if c.rejects { return answer(None, notes, Some("unrecognized_name"), None, NOTHING, &[], UNFOLLOWED, unread || addresses) }
     let settings: Vec<Setting> = c.server.written.iter().map(|(name, w)| Setting { name, value: w.value.clone(), at: Some(w.at.clone()) }).collect();
-    let chosen = connected_json(&c.server.at, c.on, c.default_at, &settings);
-    let open = stream_not_evaluated(servers, &c, to, sni);
+    let chosen = connected_json(&c.server.at, c.on, c.server_reason(), c.named, c.default_at, &settings);
+    let open = stream_not_evaluated(servers, &c, to);
     let text = stream_text(c.server).filter(|_| open.is_empty());
     let followed = text.map_or(UNFOLLOWED.into(), |t| format!("\"steps\":[],\"answer\":{{\"status\":null,\"text\":{},\"location\":null}}", quote(&t)));
-    let addresses = to.unix.is_none() && servers.iter().flat_map(|s| stream_listen(s, to)).any(|a| a.is_stand_in() && a != c.on && matches!(a, Socket::Inet(a) if a.port() == to.port));
     answer(None, notes, None, None, &chosen, &open, &followed, unread || addresses || !open.is_empty())
 }
 
@@ -956,7 +958,7 @@ pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String 
     let unread = conf::unread_includes(&notes);
     let ask = match request {
         Request::Http(ask) => ask,
-        Request::Stream(to, sni) => return stream_json(&accepted.stream, &to, sni.is_some(), &notes, unread),
+        Request::Stream(to) => return stream_json(&accepted.stream, &to, &notes, unread),
         Request::Mail(to) => return mail_json(&accepted.mail, &to, &notes, unread),
     };
     if let Ok(Some(alert)) = explain::handshake(&accepted.config, &ask) { return answer(None, &notes, Some(alert), None, NOTHING, &[], UNFOLLOWED, unread) }
@@ -1286,28 +1288,31 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_choice_by_name_is_said_not_to_be_made() {
+    fn a_stream_choice_by_sni_is_made_over_tls_and_the_one_by_preread_is_said_not_to_be() {
         let open = r#""not_evaluated":[{"name":"server_name","value":"b *.c","file":"m","line":4}],"steps":[],"answer":null,"may_differ":true"#;
         let closed = r#""not_evaluated":[],"steps":[],"answer":{"status":null,"text":"a","location":null},"may_differ":false"#;
         let two = |listen: &str, more: &str| format!("server {{ listen 9000{listen}; server_name a; {more} return a; }}\nserver {{ listen 9000; server_name b *.c; return b; }}\nserver {{ listen 9001; server_name d; return d; }}");
         let (sni, none) = (r#""port":9000,"sni":"b""#, r#""port":9000,"sni":null"#);
         let ssl = two(" ssl", "ssl_certificate c; ssl_certificate_key k;");
         let preread = two("", "ssl_preread on;");
-        for conf in [&ssl, &preread] {
-            assert!(streamed("1.31", conf, sni).contains(open), "{}", streamed("1.31", conf, sni));
-            assert!(streamed("1.25", conf, sni).contains(open));
-            assert!(streamed("1.31", conf, none).contains(closed), "{}", streamed("1.31", conf, none));
+        for minor in ["1.25", "1.31"] {
+            assert!(streamed(minor, &preread, sni).contains(open), "{}", streamed(minor, &preread, sni));
+            let b = streamed(minor, &ssl, sni);
+            assert!(b.contains(r#""server":{"file":"m","line":4,"reason":"exact","name":"b","address":"0.0.0.0:9000","default_at":null}"#), "{b}");
+            assert!(b.contains(r#""not_evaluated":[],"steps":[],"answer":{"status":null,"text":"b","location":null},"may_differ":false"#), "{b}");
+            assert!(streamed(minor, &ssl, r#""port":9000,"sni":"x.c""#).contains(r#""reason":"wildcard","name":"*.c""#));
+            for conf in [&ssl, &preread] { assert!(streamed(minor, conf, none).contains(closed), "{}", streamed(minor, conf, none)) }
         }
         assert!(streamed("1.24", "server { listen 9000; ssl_preread on; return a; }", sni).contains(closed));
         let both = two(" ssl", "ssl_certificate c; ssl_certificate_key k; ssl_preread on;");
         assert!(streamed("1.31", &both, none).contains(r#""not_evaluated":[{"name":"ssl_preread","value":"on","file":"m","line":3}],"steps":[],"answer":null,"may_differ":true"#));
         let rejecting = streamed("1.31", "server { listen 9000 ssl; ssl_reject_handshake on; return a; }", none);
-        assert!(rejecting.contains(r#""not_evaluated":[{"name":"ssl_reject_handshake","value":"on","file":"m","line":3}],"steps":[],"answer":null,"may_differ":true"#), "{rejecting}");
+        assert_eq!(rejecting, r#"{"error":null,"notes":[],"handshake":"unrecognized_name","status":null,"server":null,"location":null,"settings":[],"not_evaluated":[],"steps":[],"answer":null,"may_differ":false}"#);
     }
 
     #[test]
     fn a_stream_request_is_read_strictly() {
-        let read = |more: &str| super::read_request(&format!(r#"{{"scheme":"stream","host":"a"{more}}}"#)).map(|r| match r { Request::Stream(to, sni) => (to.port, to.unix, to.udp, sni), _ => panic!("not stream") });
+        let read = |more: &str| super::read_request(&format!(r#"{{"scheme":"stream","host":"a"{more}}}"#)).map(|r| match r { Request::Stream(to) => (to.port, to.unix, to.udp, to.sni), _ => panic!("not stream") });
         assert_eq!(read(r#","port":1"#), Ok((1, None, false, None)));
         assert_eq!(read(r#","port":1,"unix":"/s","udp":true,"sni":"b","headers":null"#), Ok((1, Some("/s".into()), true, Some("b".into()))));
         for (name, value) in [("method", "\"GET\""), ("path", "\"/\""), ("headers", "{}"), ("version", "\"HTTP/1.1\""), ("host_header", "true"), ("authority", "\"a\""), ("files", "[]"), ("resumed_hostname", "\"a\"")] {
