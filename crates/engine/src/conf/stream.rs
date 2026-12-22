@@ -1192,7 +1192,7 @@ mod tests {
     use crate::nginx_version::{NginxVersion, VERSIONS, with};
     use crate::config::tests::Mem;
     use crate::conf::{Host, tests::Literals};
-    use std::net::{IpAddr, SocketAddr};
+    use core::net::{IpAddr, SocketAddr};
     use std::path::Path;
 
     struct WithModules(Mem);
