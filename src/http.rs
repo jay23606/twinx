@@ -1039,11 +1039,12 @@ async fn turn(client: Client, asked: Asked, spare: &mut Spare) -> Option<Client>
             if !drained { return None; }
             buf = u.rest;
         }
-        if !level.body_in_file_only || level.body_clean { r.body_file.map(std::fs::remove_file); }
+        if !level.body_in_file_only || level.body_clean { r.body_file.take().map(std::fs::remove_file); }
         if reset {
             if let Some(tcp) = stream.tcp() { let _ = socket2::SockRef::from(tcp).set_linger(Some(Duration::ZERO)); }
             return None;
         }
+        r.recycle();
         if idle.is_none() || cut || SHUTTING.load(Ordering::SeqCst) || matches!(stream, Stream::Pipe(_)) {
             let lingers = match level.lingering_close {
                 Some(false) => !discarded && (parsed.is_err() || unbuffered || piped || !buf.is_empty() || stream.waiting()),
@@ -1073,6 +1074,7 @@ struct Scan {
 fn overflow(head: &[u8], first: usize, scan: &mut Scan, buffers: impl Fn(Option<&str>) -> (usize, usize)) -> Result<usize, (u16, usize)> {
     let Scan { start, cap, used, host, line, searched } = scan;
     if *cap == 0 { *cap = first }
+    if head.len() < *start + *cap { return Ok(*start + *cap) }
     while *line < head.len() {
         let from = (*searched).max(*line);
         let end = line_end(&head[from..]).map(|i| from + i);
