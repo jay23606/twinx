@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::backtrack::Steps;
@@ -198,10 +199,14 @@ pub fn named<'a>(headers: &'a [(String, String)], name: &str) -> impl Iterator<I
 }
 
 pub fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String> {
+    joined_or_only(headers, name, sep).map(Cow::into_owned)
+}
+
+pub fn joined_or_only<'a>(headers: &'a [(String, String)], name: &str, sep: &str) -> Option<Cow<'a, str>> {
     let mut values = named(headers, name);
-    let mut out = values.next()?.to_string();
-    values.for_each(|v| out.extend([sep, v]));
-    Some(out)
+    let mut all = Cow::Borrowed(values.next()?);
+    values.for_each(|value| { let all = all.to_mut(); all.push_str(sep); all.push_str(value) });
+    Some(all)
 }
 
 pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
