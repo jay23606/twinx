@@ -195,7 +195,7 @@ pub struct LocationOf<K: kind::Kind> {
     pub path: String,
     pub level: LevelOf<K>,
     pub auto_redirect: bool,
-    pub children: Vec<usize>,
+    pub children: crate::route::Children,
     pub at: String,
     pub args: Vec<String>,
 }
@@ -207,7 +207,7 @@ pub struct ServerOf<K: kind::Kind> {
     pub name: Arc<str>,
     pub level: LevelOf<K>,
     pub locations: Vec<LocationOf<K>>,
-    pub children: Vec<usize>,
+    pub children: crate::route::Children,
     pub ssl: Vec<K::Addr>,
     pub tls: K::ServerTls,
     pub defaults: Vec<K::Addr>,
