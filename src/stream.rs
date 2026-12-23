@@ -18,7 +18,13 @@ pub enum Stream {
 }
 
 #[derive(Debug)]
-pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<tokio::sync::watch::Receiver<()>>>, pub failed: Option<Failed> }
+pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<Reader>>, pub failed: Option<Failed> }
+
+#[derive(Debug)]
+pub struct Reader { pub gone: tokio::sync::watch::Receiver<()>, pub handing: Option<Handing> }
+
+#[derive(Debug)]
+pub struct Handing { pub to: tokio::sync::oneshot::Sender<crate::h2::Answered>, pub head: Option<(crate::h2::Answered, usize)> }
 
 pub type Failed = std::sync::Arc<std::sync::OnceLock<(Option<i32>, std::io::ErrorKind, Option<crate::fastcgi::Invalid>)>>;
 
@@ -41,9 +47,31 @@ impl Pipe {
             read => read,
         }
     }
+
+    fn poll_hand(&mut self, cx: &mut Context, bufs: &[IoSlice]) -> Option<Poll<std::io::Result<usize>>> {
+        let left = &mut self.reader.as_mut()?.handing.as_mut()?.head.as_mut()?.1;
+        let mut rest = [IoSlice::new(&[]); 8];
+        let count = bufs.len().min(rest.len());
+        rest[..count].copy_from_slice(&bufs[..count]);
+        let mut rest = &mut rest[..count];
+        let taken = rest.iter().map(|b| b.len()).sum::<usize>().min(*left);
+        IoSlice::advance_slices(&mut rest, taken);
+        let wrote = match Pin::new(&mut self.end).poll_write_vectored(cx, rest) {
+            Poll::Ready(Ok(n)) => n,
+            Poll::Pending if taken > 0 => 0,
+            other => return Some(other),
+        };
+        *left -= taken;
+        if *left == 0 && let Some(Handing { to, head: Some((head, _)) }) = self.reader.as_mut()?.handing.take() { let _ = to.send(head); }
+        Some(Poll::Ready(Ok(taken + wrote)))
+    }
 }
 
 impl Stream {
+    pub fn handing(&mut self) -> Option<&mut Option<Handing>> {
+        match self { Stream::Pipe(p) => p.reader.as_mut().map(|r| &mut r.handing).filter(|h| h.is_some()), _ => None }
+    }
+
     pub fn tcp(&self) -> Option<&TcpStream> {
         match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Pipe(_) => None }
     }
@@ -92,13 +120,15 @@ impl AsyncRead for Stream {
 }
 
 impl AsyncWrite for Stream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let buf = &buf[..buf.len().min(self.most())];
+        if let Stream::Pipe(p) = &mut *self && let Some(handed) = p.poll_hand(cx, &[IoSlice::new(buf)]) { return handed }
         each!(self, s => Pin::new(s).poll_write(cx, buf))
     }
 
-    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
         if self.most() < usize::MAX { return self.poll_write(cx, bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b)) }
+        if let Stream::Pipe(p) = &mut *self && let Some(handed) = p.poll_hand(cx, bufs) { return handed }
         each!(self, s => Pin::new(s).poll_write_vectored(cx, bufs))
     }
 
@@ -296,7 +326,7 @@ impl AsyncRead for Writing<'_, '_> {
 impl Writing<'_, '_> {
     pub async fn gone(&self) {
         use std::os::fd::AsRawFd;
-        let reader = match &**self.0.borrow() { Stream::Pipe(pipe) => pipe.reader.clone(), _ => None };
+        let reader = match &**self.0.borrow() { Stream::Pipe(pipe) => pipe.reader.as_ref().map(|r| Box::new(r.gone.clone())), _ => None };
         if let Some(mut reader) = reader { while reader.changed().await.is_ok() {} return }
         loop {
             let readable = |cx: &mut Context| self.0.borrow().tcp().map_or(Poll::Pending, |tcp| tcp.poll_read_ready(cx));
@@ -327,7 +357,7 @@ pub async fn closed(tcp: &TcpStream) {
 
 pub async fn gone(client: &Stream) {
     match client {
-        Stream::Pipe(pipe) => match pipe.reader.clone() {
+        Stream::Pipe(pipe) => match pipe.reader.as_ref().map(|r| Box::new(r.gone.clone())) {
             Some(mut reader) => Box::pin(async move { while reader.changed().await.is_ok() {} }).await,
             None => std::future::pending().await,
         },
