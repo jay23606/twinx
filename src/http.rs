@@ -7212,7 +7212,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn shutting_down_answers_connections_already_accepted() {
+    fn shutting_down_answers_connections_already_accepted_in_its_own_process() {
         let _busy = alone();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -7250,7 +7250,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_client_closing_during_a_limit_req_delay_ends_the_request_with_499() {
+    fn a_client_closing_during_a_limit_req_delay_ends_the_request_with_499_in_its_own_process() {
         let _busy = alone();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -9522,7 +9522,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn connections_have_numbers_in_the_log() {
+    fn connections_have_numbers_in_the_log_in_its_own_process() {
         let _alone = alone();
         let errors = log_path("numbers");
         let (addr, _count) = plays(&vec![], true);
@@ -9795,7 +9795,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn answers_being_passed_end_when_the_time_to_shut_down_has_passed() {
+    fn answers_being_passed_end_when_the_time_to_shut_down_has_passed_in_its_own_process() {
         let _busy = alone();
         let log = log_path("halted");
         let with_body = format!("{LENGTH}ab");
@@ -12717,7 +12717,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
-    fn files_are_sent_until_the_time_to_shut_down_has_passed() {
+    fn files_are_sent_until_the_time_to_shut_down_has_passed_in_its_own_process() {
         let _busy = alone();
         sent_until("halted-files", &[("", "halt"), ("limit_rate 40k;", "halt"), ("sendfile on; tcp_nopush on;", "halt"), ("sendfile on; limit_rate 40k;", "halt")]);
     }
