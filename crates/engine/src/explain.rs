@@ -186,7 +186,7 @@ fn settings_of(written: &[(&'static str, Written)]) -> Vec<Setting> {
 
 fn reason(named: Option<&ServerName>, default_at: Option<&str>) -> &'static str {
     match named {
-        Some(ServerName::Exact(_)) => "exact",
+        Some(ServerName::Exact(_) | ServerName::Bare(_)) => "exact",
         Some(ServerName::Leading(_) | ServerName::Trailing(_)) => "wildcard",
         Some(ServerName::Regex(_)) => "regex",
         None if default_at.is_some() => "default_server",
@@ -310,7 +310,7 @@ pub fn head(ask: &Ask) -> String {
 pub fn name(n: &ServerName) -> String {
     match n {
         ServerName::Exact(n) if n.is_empty() => "\"\"".to_string(),
-        ServerName::Exact(n) => n.clone(),
+        ServerName::Exact(n) | ServerName::Bare(n) => n.clone(),
         ServerName::Leading(suffix) => format!("*{suffix}"),
         ServerName::Trailing(prefix) => format!("{prefix}*"),
         ServerName::Regex(re) => format!("~{}", re.as_str().strip_prefix("(?i)").unwrap_or(re.as_str())),
@@ -769,6 +769,24 @@ mod tests {
                 assert_eq!(choose_stream(&stream.stream, &to).unwrap().server.at, at, "{minor} {client}");
             }
         });
+    }
+
+    #[test]
+    fn a_stream_name_is_ignored_when_an_earlier_server_has_it() {
+        let text = "stream {
+ssl_preread on;
+server { listen 9000; server_name dup.a plain.a .dot.a *.star.a ~^x..r$; return a; }
+server { listen 9000; server_name .wild.a .plain.a dot.a .star.a ~^y; return a; }
+server { listen 9000 default_server; server_name dup.a b.wild.a ~^x ~^y; return a; }
+server { listen 9000; server_name star.a; return a; }
+}";
+        for minor in ["1.26", "1.31"] {
+            let a = accepted_at(minor, text);
+            for (name, at) in [("dup.a", 4), ("b.wild.a", 6), ("c.wild.a", 5), (".wild.a", 5), ("plain.a", 4), ("c.plain.a", 6), ("dot.a", 4), ("c.dot.a", 4), ("c.star.a", 4), ("star.a", 6), ("xa.r", 4), ("y.r", 5)] {
+                let to = Connect { sni: Some(name.into()), ..stream_from(None) };
+                assert_eq!(choose_stream(&a.stream, &to).unwrap().server.at, format!("t:{at}"), "{minor} {name}");
+            }
+        }
     }
 
     #[test]
