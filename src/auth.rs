@@ -10,9 +10,11 @@ pub fn password<'a>(file: &'a [u8], user: &[u8]) -> Option<&'a [u8]> {
     rest.split(|c| b"\r:".contains(c)).next()
 }
 
-pub fn verify(key: &[u8], stored: &[u8]) -> bool {
+/// `None` when the stored hash is in a format this module cannot verify (for example
+/// yescrypt `$y$` or scrypt `$7$`); otherwise whether the key matches the stored hash.
+pub fn verify(key: &[u8], stored: &[u8]) -> Option<bool> {
     let (key, stored) = (until_nul(key), until_nul(stored));
-    crypt(key, stored).is_some_and(|e| e == stored)
+    crypt(key, stored).map(|e| e == stored)
 }
 
 fn until_nul(s: &[u8]) -> &[u8] {
@@ -90,18 +92,26 @@ mod tests {
 
     #[test]
     fn verifies_each_scheme() {
-        assert!(verify(b"password", b"$apr1$salt$Xxd1irWT9ycqoYxGFn4cb."));
-        assert!(!verify(b"123", b"$apr1$salt$Xxd1irWT9ycqoYxGFn4cb."));
-        assert!(verify(b"password", b"$1$salt$qJH7.N4xYta3aEG/dfqo/0"));
-        assert!(verify(b"password", b"sa3tHJ3/KuYvI"));
-        assert!(verify(b"password", b"{PLAIN}password"));
-        assert!(verify(b"password\0x", b"{PLAIN}password"));
-        assert!(verify(b"password", b"{SSHA}yI6cZwQadOA1e+/f+T+H3eCQQhRzYWx0"));
-        assert!(verify(b"password", b"{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="));
-        assert!(!verify(b"password", b"{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g"));
-        for broken in ["$1$", "$apr1$", "{SSHA}_____wQadOA1e+/f+T+H3eCQQhRzYWx0", "{SSHA}Zm9vCg==", "$9$x"] {
-            assert!(!verify(b"1", broken.as_bytes()), "{broken}");
+        assert_eq!(verify(b"password", b"$apr1$salt$Xxd1irWT9ycqoYxGFn4cb."), Some(true));
+        assert_eq!(verify(b"123", b"$apr1$salt$Xxd1irWT9ycqoYxGFn4cb."), Some(false));
+        assert_eq!(verify(b"password", b"$1$salt$qJH7.N4xYta3aEG/dfqo/0"), Some(true));
+        assert_eq!(verify(b"password", b"sa3tHJ3/KuYvI"), Some(true));
+        assert_eq!(verify(b"password", b"{PLAIN}password"), Some(true));
+        assert_eq!(verify(b"password\0x", b"{PLAIN}password"), Some(true));
+        assert_eq!(verify(b"password", b"{SSHA}yI6cZwQadOA1e+/f+T+H3eCQQhRzYWx0"), Some(true));
+        assert_eq!(verify(b"password", b"{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="), Some(true));
+        assert_eq!(verify(b"password", b"{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g"), Some(false));
+        for broken in ["$1$", "$apr1$", "{SSHA}_____wQadOA1e+/f+T+H3eCQQhRzYWx0", "{SSHA}Zm9vCg=="] {
+            assert_ne!(verify(b"1", broken.as_bytes()), Some(true), "{broken}");
         }
+    }
+
+    #[test]
+    fn reports_an_unknown_hash_format() {
+        assert_eq!(verify(b"password", b"$y$j9T$salt$hash"), None);
+        assert_eq!(verify(b"password", b"$7$DU..../....salt$hash"), None);
+        assert_eq!(verify(b"password", b"$9$x"), None);
+        assert_eq!(verify(b"password", b"$apr1$salt$Xxd1irWT9ycqoYxGFn4cb."), Some(true));
     }
 
     #[test]

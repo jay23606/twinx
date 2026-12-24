@@ -2260,8 +2260,11 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
     }
     let user_text = String::from_utf8_lossy(&user);
     match crate::auth::password(&text, &user) {
-        Some(stored) if crate::auth::verify(&key, stored) => None,
-        Some(_) => { error_log(level, r, &format!("user \"{user_text}\": password mismatch")); challenge() }
+        Some(stored) => match crate::auth::verify(&key, stored) {
+            Some(true) => None,
+            Some(false) => { error_log(level, r, &format!("user \"{user_text}\": password mismatch")); challenge() }
+            None => { error_log(level, r, &format!("user \"{user_text}\": password hash format not supported")); challenge() }
+        },
         None => { error_log(level, r, &format!("user \"{user_text}\" was not found in \"{}\"", path.display())); challenge() }
     }
 }
