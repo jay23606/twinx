@@ -4179,7 +4179,12 @@ fn streams(r: &Request, resp: &Response) -> bool {
 fn coded(resp: &mut Response, coder: Coder) {
     recoded(resp);
     resp.unknown_length = true;
-    match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = Some(Box::new(coder)), (_, Some(file), _) => file.coder = Some(Box::new(coder)), (_, _, Some(s)) => slice_coded(&mut resp.body, s, coder), _ => {} }
+    match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = chained(rest.coder.take(), coder), (_, Some(file), _) => file.coder = chained(file.coder.take(), coder), (_, _, Some(s)) => slice_coded(&mut resp.body, s, coder), _ => {} }
+}
+
+/// Adds `coder` after the one already set, so that the earlier stage's output goes through it.
+fn chained(earlier: Option<Box<Coder>>, coder: Coder) -> Option<Box<Coder>> {
+    Some(Box::new(match earlier { Some(first) => (*first).then(coder), None => coder }))
 }
 
 async fn pass<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, rest: Box<Rest>, resp: &mut Response, head: (&[u8], bool), mut pace: Pace, of: (&Level, &Request), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
@@ -5197,8 +5202,8 @@ fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
     let mime = crate::charset::mime(ctype).to_ascii_lowercase();
     resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
     let Some(Ok(table)) = table else { return };
-    let coder = Some(Box::new(Coder::recode(table)));
-    match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = coder, (_, Some(file), _) => file.coder = coder, (_, _, Some(s)) => slice_coded(&mut resp.body, s, Coder::recode(table)), _ => (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None) }
+    let coder = Coder::recode(table);
+    match (&mut resp.rest, &mut resp.file, &mut resp.slices) { (Some(rest), ..) => rest.coder = chained(rest.coder.take(), coder), (_, Some(file), _) => file.coder = chained(file.coder.take(), coder), (_, _, Some(s)) => slice_coded(&mut resp.body, s, coder), _ => (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None) }
 }
 
 fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io::Error) -> Response {
@@ -13768,6 +13773,38 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let ignoring = crate::conf::build(&crate::config::parse("events { } http { charset_map B A { } proxy_ignore_headers X-Accel-Charset; server { } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         assert_eq!(overriding(&ignoring.servers[0].level, &r, &accel("A").into()), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn charset_and_gzip_or_gunzip_both_apply() {
+        let _busy = serving_on();
+        let dir = files("charset-chain");
+        let (x, y) = ("X".repeat(40_000), "Y".repeat(40_000));
+        std::fs::write(dir.join("page.html"), &x).unwrap();
+        std::fs::write(dir.join("zipped.html.gz"), member(&[x.as_str()]).concat()).unwrap();
+        let site = format!("charset_map B A {{ 58 59; }} server {{ root {}; default_type text/html; charset A; source_charset B; ", dir.display());
+        let file_gzip = format!("{site} gzip on; gzip_types *; }}");
+        let (head, data, _) = opened(&block_on(received(&file_gzip, "GET /page.html HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n")));
+        assert!(head.contains("Content-Type: text/html; charset=A") && head.contains(GZ), "{head}");
+        assert_eq!(data, y);
+        let file_gunzip = format!("{site} gunzip on; gzip_static always; }}");
+        let (head, data, _) = opened(&block_on(received(&file_gunzip, "GET /zipped.html HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")));
+        assert!(head.contains("Content-Type: text/html; charset=A") && !head.contains("Content-Encoding"), "{head}");
+        assert_eq!(data, y);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let (addr, _) = plays(&pieces_after(&with_length(x.len(), ""), &[x.as_bytes().to_vec()]), false);
+        let proxied = format!("charset_map B A {{ 58 59; }} upstream u {{ server {addr}; keepalive 4; }} server {{ location / {{ proxy_pass http://u; charset A; source_charset B; gzip on; gzip_types *; }} }}");
+        let (head, data, _) = opened(&block_on(bytes_arriving(&proxied, GZIP11)).concat());
+        assert!(head.contains("Content-Type: text/html; charset=A") && head.contains(GZ), "{head}");
+        assert_eq!(data, y);
+
+        let gz = member(&[x.as_str()]).concat();
+        let (addr, _) = plays(&pieces_after(&with_length(gz.len(), GZ), &[gz.clone()]), false);
+        let proxied = format!("charset_map B A {{ 58 59; }} upstream u {{ server {addr}; keepalive 4; }} server {{ location / {{ proxy_pass http://u; charset A; source_charset B; gunzip on; }} }}");
+        let (head, data, _) = opened(&block_on(bytes_arriving(&proxied, HTTP11)).concat());
+        assert!(head.contains("Content-Type: text/html; charset=A") && !head.contains("Content-Encoding"), "{head}");
+        assert_eq!(data, y);
     }
 
     #[test]

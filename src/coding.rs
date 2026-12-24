@@ -9,7 +9,7 @@ const NGINX_STATE: usize = 8192 + 16 + (1 << 17) + 131072 + (5 << 14);
 pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, begun: bool, flush: bool, to: Option<std::rc::Rc<crate::vars::Shared>> }
 
 #[derive(Debug)]
-enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>) }
+enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>), Chain(Box<Coder>, Box<Coder>) }
 
 struct Gzip { deflate: Deflate, crc: Crc, held: bool, filled: bool, postpone: usize, waiting: Option<Vec<u8>>, from: usize, no_buffer: bool, size: usize, number: usize }
 
@@ -120,6 +120,12 @@ impl Coder {
         Coder::new(Coding::Sub(Box::new(streaming)), Vec::new())
     }
 
+    /// Runs this coder's output through `next`, so that both apply in order.
+    /// Only the last stage may hold output back; the others pass everything on.
+    pub fn then(self, next: Coder) -> Coder {
+        Coder::new(Coding::Chain(Box::new(self), Box::new(next)), Vec::new())
+    }
+
     fn new(coding: Coding, out: Vec<u8>) -> Coder {
         Coder { coding, out, ready: 0, taken: 0, begun: false, flush: false, to: None }
     }
@@ -160,6 +166,22 @@ impl Coder {
                 self.ready = self.out.len();
                 true
             }
+            Coding::Chain(first, next) => {
+                loop {
+                    let done = first.code(data, flush, cut)?;
+                    let piece = first.ready().to_vec();
+                    first.written();
+                    loop {
+                        let all = next.code(&piece, flush, cut)?;
+                        self.out.extend_from_slice(next.ready());
+                        next.written();
+                        if all { break }
+                    }
+                    if done { break }
+                }
+                self.ready = self.out.len();
+                true
+            }
         };
         if all { (self.taken, self.begun) = (0, false); }
         Ok(all)
@@ -177,6 +199,20 @@ impl Coder {
             Coding::Gunzip(gunzip) => if gunzip.at != At::End { return Err("inflate() returned -5 on response end".to_string()) },
             Coding::Recode(_) => {}
             Coding::Sub(streaming) => streaming.end(&mut self.out),
+            Coding::Chain(first, next) => {
+                first.end()?;
+                let piece = first.ready().to_vec();
+                first.written();
+                loop {
+                    let all = next.code(&piece, false, false)?;
+                    self.out.extend_from_slice(next.ready());
+                    next.written();
+                    if all { break }
+                }
+                next.end()?;
+                self.out.extend_from_slice(next.ready());
+                next.written();
+            }
         }
         self.ready = self.out.len();
         Ok(())
